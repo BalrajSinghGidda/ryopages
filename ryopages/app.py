@@ -1,12 +1,14 @@
 """Ryopages: a lithic, Ryoku-native PDF reader.
 
-Phase 0 proves the core loop: open a PDF from anywhere, render it natively
-with Poppler, move between pages, and zoom — all wearing Ryoku's live matugen
-palette.  Library/recents, search and annotations arrive in later phases.
+Phase 0 proved native Poppler rendering.  Phase 1 adds the daily-reader
+layer: a recents/library shelf for PDFs that live anywhere, per-document
+resume (page, zoom and scroll), and full-text search with highlighted
+matches.
 """
 
 import math
 import sys
+import time
 from pathlib import Path
 
 import gi
@@ -15,8 +17,10 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Poppler", "0.18")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango, Poppler
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango, Poppler
 
+from .library import LibraryStore, ensure_thumbnail
 from .state import load_state, save_state
 from .theme import ThemeWatcher
 
@@ -25,6 +29,7 @@ APP_NAME = "Ryopages"
 PAGE_PADDING = 64
 MIN_ZOOM = 0.25
 MAX_ZOOM = 4.0
+MAX_SEARCH_MATCHES = 1000
 
 
 def _clamp(value, low, high):
@@ -46,6 +51,22 @@ def _display_path(path: Path) -> str:
         return "~/" + str(path.relative_to(Path.home()))
     except ValueError:
         return str(path)
+
+
+def _relative_time(timestamp) -> str:
+    try:
+        delta = max(0, time.time() - float(timestamp))
+    except Exception:
+        return ""
+    if delta < 60:
+        return "just now"
+    if delta < 3600:
+        return f"{int(delta // 60)}m ago"
+    if delta < 86400:
+        return f"{int(delta // 3600)}h ago"
+    if delta < 86400 * 30:
+        return f"{int(delta // 86400)}d ago"
+    return time.strftime("%d %b %Y", time.localtime(float(timestamp)))
 
 
 def _hex_rgba(value: str, alpha: float = 1.0):
@@ -79,6 +100,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
         )
         self.add_css_class("rp-window")
 
+        self.library = LibraryStore()
         self.document = None
         self.file_path = None
         self.document_title = ""
@@ -90,6 +112,16 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self.effective_zoom = self.zoom
         self._last_canvas_width = 0
         self._updating_controls = False
+        self._restoring = False
+        self._save_timer = None
+        self._search_timer = None
+        self._pending_scroll = None
+        self._pending_scroll_attempts = 0
+
+        self.search_query = ""
+        self.search_matches = []
+        self.search_index = -1
+        self.search_truncated = False
 
         self.theme = ThemeWatcher(on_reload=self._queue_redraw)
 
@@ -109,9 +141,9 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self._sidebar_scroll.set_visible(bool(self._state.get("sidebar", True)))
 
         self._stack = Gtk.Stack(hexpand=True, vexpand=True)
-        self._stack.add_named(self._build_empty_state(), "empty")
+        self._stack.add_named(self._build_shelf(), "shelf")
         self._stack.add_named(self._build_viewer(), "viewer")
-        self._stack.set_visible_child_name("empty")
+        self._stack.set_visible_child_name("shelf")
 
         self._paned.set_start_child(self._sidebar_scroll)
         self._paned.set_end_child(self._stack)
@@ -127,6 +159,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self._install_drop_target()
         self._install_keyboard()
         self.connect("close-request", self._on_close_request)
+        self._refresh_library_views()
         self._refresh_controls()
 
     # -- chrome ---------------------------------------------------------
@@ -147,6 +180,14 @@ class RyopagesWindow(Adw.ApplicationWindow):
         )
         sidebar_button.connect("clicked", lambda *_: self.toggle_sidebar())
         left.append(sidebar_button)
+
+        shelf_button = Gtk.Button(
+            icon_name="view-grid-symbolic",
+            css_classes=["flat"],
+            tooltip_text="Library shelf",
+        )
+        shelf_button.connect("clicked", lambda *_: self.show_shelf())
+        left.append(shelf_button)
         bar.set_start_widget(left)
 
         self.path_label = Gtk.Label(label="OPEN PDF", ellipsize=Pango.EllipsizeMode.END)
@@ -160,6 +201,13 @@ class RyopagesWindow(Adw.ApplicationWindow):
         bar.set_center_widget(self.path_button)
 
         actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        search_button = Gtk.Button(
+            icon_name="edit-find-symbolic",
+            css_classes=["flat"],
+            tooltip_text="Search text (Ctrl+F)",
+        )
+        search_button.connect("clicked", lambda *_: self.focus_search())
+        actions.append(search_button)
         open_button = Gtk.Button(
             icon_name="document-open-symbolic",
             css_classes=["flat"],
@@ -314,6 +362,63 @@ class RyopagesWindow(Adw.ApplicationWindow):
         )
         actual_button.connect("clicked", lambda *_: self.set_zoom(1.0))
         box.append(actual_button)
+
+        box.append(self._section("04", "SEARCH", "探"))
+        self.search_entry = Gtk.SearchEntry(
+            placeholder_text="Search text",
+            css_classes=["rp-search"],
+        )
+        self.search_entry.connect("search-changed", self._on_search_changed)
+        self.search_entry.connect("activate", self._on_search_activate)
+        search_keys = Gtk.EventControllerKey.new()
+        search_keys.connect("key-pressed", self._on_search_key_pressed)
+        self.search_entry.add_controller(search_keys)
+        box.append(self.search_entry)
+
+        search_row = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=6,
+            css_classes=["rp-control-row"],
+        )
+        self.search_prev_button = Gtk.Button(
+            icon_name="go-up-symbolic",
+            css_classes=["rp-button"],
+            tooltip_text="Previous match (Shift+F3)",
+        )
+        self.search_prev_button.connect("clicked", lambda *_: self.previous_match())
+        search_row.append(self.search_prev_button)
+        self.search_result_label = Gtk.Label(
+            label="No search",
+            hexpand=True,
+            halign=Gtk.Align.CENTER,
+            css_classes=["rp-search-result"],
+        )
+        search_row.append(self.search_result_label)
+        self.search_next_button = Gtk.Button(
+            icon_name="go-down-symbolic",
+            css_classes=["rp-button"],
+            tooltip_text="Next match (F3 / Enter)",
+        )
+        self.search_next_button.connect("clicked", lambda *_: self.next_match())
+        search_row.append(self.search_next_button)
+        self.search_clear_button = Gtk.Button(
+            icon_name="edit-clear-symbolic",
+            css_classes=["rp-button"],
+            tooltip_text="Clear search (Esc)",
+        )
+        self.search_clear_button.connect("clicked", lambda *_: self.clear_search())
+        search_row.append(self.search_clear_button)
+        box.append(search_row)
+
+        box.append(self._section("05", "LIBRARY", "棚"))
+        shelf_button = Gtk.Button(label="OPEN SHELF", css_classes=["rp-button"])
+        shelf_button.connect("clicked", lambda *_: self.show_shelf())
+        box.append(shelf_button)
+        self.sidebar_recents = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=2,
+        )
+        box.append(self.sidebar_recents)
         box.append(Gtk.Label(
             label="Ctrl + scroll zooms. Drag a PDF anywhere onto the window to open it.",
             xalign=0,
@@ -324,36 +429,70 @@ class RyopagesWindow(Adw.ApplicationWindow):
         spacer = Gtk.Box(vexpand=True)
         box.append(spacer)
         box.append(Gtk.Label(
-            label="PDF ONLY · PHASE 0",
+            label="PDF ONLY · PHASE 1",
             xalign=0,
             css_classes=["rp-hint", "rp-mono"],
         ))
         return box
 
-    def _build_empty_state(self):
-        box = Gtk.Box(
-            orientation=Gtk.Orientation.VERTICAL,
-            spacing=14,
-            halign=Gtk.Align.CENTER,
-            valign=Gtk.Align.CENTER,
+    def _build_shelf(self):
+        outer = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
             hexpand=True,
             vexpand=True,
+            css_classes=["rp-viewer"],
         )
-        box.append(Gtk.Label(label="頁", css_classes=["rp-empty-mark"]))
-        box.append(Gtk.Label(label="RYOPAGES", css_classes=["rp-empty-title"]))
-        box.append(Gtk.Label(
-            label="Open a PDF from anywhere. No library folder required.",
+        box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=16,
+            css_classes=["rp-shelf"],
+        )
+
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        title_box.append(Gtk.Label(
+            label="頁  RYOPAGES",
+            xalign=0,
+            css_classes=["rp-shelf-title"],
+        ))
+        title_box.append(Gtk.Label(
+            label="Your PDFs can live anywhere. Pick up where you left off.",
+            xalign=0,
+            wrap=True,
             css_classes=["rp-empty-sub"],
         ))
+        header.append(title_box)
+        header.append(Gtk.Box(hexpand=True))
         open_button = Gtk.Button(label="OPEN PDF", css_classes=["rp-button"])
-        open_button.set_halign(Gtk.Align.CENTER)
+        open_button.set_valign(Gtk.Align.CENTER)
         open_button.connect("clicked", lambda *_: self.open_dialog())
-        box.append(open_button)
-        box.append(Gtk.Label(
-            label="CTRL+O  ·  DRAG & DROP  ·  RYOPAGES FILE.PDF",
-            css_classes=["rp-empty-hint"],
-        ))
-        return box
+        header.append(open_button)
+        box.append(header)
+
+        box.append(self._section("01", "RECENT DOCUMENTS", "棚"))
+        self.shelf_empty_label = Gtk.Label(
+            label="No PDFs yet. Open one with Ctrl+O, drag and drop, or `ryopages file.pdf`.",
+            xalign=0,
+            wrap=True,
+            css_classes=["rp-empty-sub"],
+        )
+        box.append(self.shelf_empty_label)
+
+        self.shelf_flow = Gtk.FlowBox(
+            homogeneous=False,
+            column_spacing=14,
+            row_spacing=14,
+            min_children_per_line=1,
+            max_children_per_line=5,
+            selection_mode=Gtk.SelectionMode.NONE,
+            valign=Gtk.Align.START,
+            halign=Gtk.Align.START,
+            hexpand=False,
+        )
+        box.append(self.shelf_flow)
+        outer.set_child(box)
+        return outer
 
     def _build_viewer(self):
         self.canvas = Gtk.DrawingArea(
@@ -372,6 +511,12 @@ class RyopagesWindow(Adw.ApplicationWindow):
             css_classes=["rp-viewer"],
         )
         self.scroller.set_child(self.canvas)
+        self.scroller.get_vadjustment().connect(
+            "value-changed", lambda *_: self._schedule_save_position()
+        )
+        self.scroller.get_hadjustment().connect(
+            "value-changed", lambda *_: self._schedule_save_position()
+        )
 
         scroll_controller = Gtk.EventControllerScroll.new(
             Gtk.EventControllerScrollFlags.VERTICAL
@@ -382,14 +527,189 @@ class RyopagesWindow(Adw.ApplicationWindow):
 
     def _build_footer(self):
         footer = Gtk.CenterBox(css_classes=["rp-footer"])
-        self.status_label = Gtk.Label(label="READY", xalign=0)
+        self.status_label = Gtk.Label(label="LIBRARY", xalign=0)
         footer.set_start_widget(self.status_label)
         self.footer_page_label = Gtk.Label(label="NO DOCUMENT")
         footer.set_center_widget(self.footer_page_label)
         footer.set_end_widget(Gtk.Label(label="頁  |||||  RYOPAGES"))
         return footer
 
-    # -- opening documents ----------------------------------------------
+    # -- library shelf ----------------------------------------------------
+
+    def show_shelf(self):
+        self._save_position()
+        self._refresh_library_views()
+        self._stack.set_visible_child_name("shelf")
+        self.set_title(APP_NAME)
+        self.status_label.set_label("LIBRARY")
+        self._refresh_controls()
+
+    def _refresh_library_views(self):
+        self._refresh_shelf()
+        self._refresh_sidebar_recents()
+
+    def _clear_box(self, box):
+        child = box.get_first_child()
+        while child is not None:
+            next_child = child.get_next_sibling()
+            box.remove(child)
+            child = next_child
+
+    def _refresh_shelf(self):
+        if not hasattr(self, "shelf_flow"):
+            return
+        self._clear_box(self.shelf_flow)
+        records = self.library.recents(24)
+        self.shelf_empty_label.set_visible(not records)
+        for record in records:
+            flow_child = Gtk.FlowBoxChild()
+            flow_child.set_child(self._make_shelf_card(record))
+            flow_child.set_halign(Gtk.Align.START)
+            flow_child.set_valign(Gtk.Align.START)
+            flow_child.set_hexpand(False)
+            self.shelf_flow.append(flow_child)
+
+    def _make_shelf_card(self, record):
+        path = Path(str(record.get("path", ""))).expanduser()
+        exists = path.is_file()
+        page_count = int(record.get("page_count", 0) or 0)
+        last_page = int(record.get("last_page", 0) or 0)
+        if page_count > 0:
+            last_page = _clamp(last_page, 0, page_count - 1)
+            progress = f"Page {last_page + 1} / {page_count} · {round((last_page + 1) * 100 / page_count)}%"
+        else:
+            progress = "Not started"
+
+        card = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=6,
+            css_classes=["rp-card"] if exists else ["rp-card", "rp-card-missing"],
+        )
+        card.set_size_request(210, -1)
+        card.set_halign(Gtk.Align.START)
+        card.set_hexpand(False)
+
+        main_button = Gtk.Button(css_classes=["rp-card-main"])
+        main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        main_box.set_size_request(186, -1)
+        thumbnail = ensure_thumbnail(record) if exists else None
+        if thumbnail is not None:
+            pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                str(thumbnail), 164, 205, True
+            )
+            picture = Gtk.Picture.new_for_pixbuf(pixbuf)
+            picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+            picture.set_can_shrink(True)
+            picture.set_size_request(164, 205)
+            picture.set_halign(Gtk.Align.CENTER)
+            main_box.append(picture)
+        else:
+            placeholder = Gtk.Label(label="頁", css_classes=["rp-card-placeholder"])
+            placeholder.set_size_request(164, 205)
+            main_box.append(placeholder)
+
+        title = Gtk.Label(
+            label=str(record.get("title") or path.stem),
+            xalign=0,
+            wrap=True,
+            ellipsize=Pango.EllipsizeMode.END,
+            css_classes=["rp-card-title"],
+        )
+        title.set_lines(2)
+        title.set_width_chars(18)
+        title.set_max_width_chars(18)
+        main_box.append(title)
+
+        location = _display_path(path.parent) if str(path.parent) else ""
+        opened = _relative_time(record.get("last_opened"))
+        meta_text = " · ".join(part for part in [location, opened] if part)
+        if not exists:
+            meta_text = "Missing file"
+        meta_label = Gtk.Label(
+            label=meta_text,
+            xalign=0,
+            wrap=True,
+            ellipsize=Pango.EllipsizeMode.END,
+            css_classes=["rp-card-meta"],
+        )
+        meta_label.set_max_width_chars(22)
+        main_box.append(meta_label)
+        main_button.set_child(main_box)
+        main_button.set_tooltip_text(str(path))
+        main_button.connect(
+            "clicked",
+            lambda *_args, p=path, ok=exists: self._open_recent(p, ok),
+        )
+        card.append(main_button)
+
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        footer.append(Gtk.Label(
+            label=progress,
+            xalign=0,
+            hexpand=True,
+            css_classes=["rp-card-progress"],
+        ))
+        remove_button = Gtk.Button(
+            icon_name="window-close-symbolic",
+            css_classes=["flat", "rp-card-remove"],
+            tooltip_text="Remove from recents",
+        )
+        remove_button.connect(
+            "clicked",
+            lambda *_args, p=str(path): self._remove_recent(p),
+        )
+        footer.append(remove_button)
+        card.append(footer)
+        return card
+
+    def _open_recent(self, path, exists):
+        if not exists:
+            self._show_error("PDF missing", f"Ryopages could not find:\n{path}")
+            self.status_label.set_label("MISSING FILE")
+            return
+        self.open_path(path)
+
+    def _remove_recent(self, path_value):
+        self.library.remove(path_value)
+        self._refresh_library_views()
+        self.status_label.set_label("REMOVED FROM RECENTS")
+
+    def _refresh_sidebar_recents(self):
+        if not hasattr(self, "sidebar_recents"):
+            return
+        self._clear_box(self.sidebar_recents)
+        records = self.library.recents(6)
+        if not records:
+            self.sidebar_recents.append(Gtk.Label(
+                label="No recents yet",
+                xalign=0,
+                css_classes=["rp-hint"],
+            ))
+            return
+        for record in records:
+            path = Path(str(record.get("path", ""))).expanduser()
+            page_count = int(record.get("page_count", 0) or 0)
+            last_page = int(record.get("last_page", 0) or 0)
+            page_text = f"p. {last_page + 1}/{page_count}" if page_count else ""
+            label = Gtk.Label(
+                label=str(record.get("title") or path.stem),
+                xalign=0,
+                ellipsize=Pango.EllipsizeMode.END,
+                hexpand=True,
+            )
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            row.append(label)
+            row.append(Gtk.Label(label=page_text, css_classes=["rp-recent-page"]))
+            button = Gtk.Button(css_classes=["rp-recent-row"])
+            button.set_child(row)
+            button.set_tooltip_text(str(path))
+            button.connect(
+                "clicked",
+                lambda *_args, p=path: self._open_recent(p, p.is_file()),
+            )
+            self.sidebar_recents.append(button)
+
+    # -- opening documents ------------------------------------------------
 
     def open_dialog(self):
         dialog = Gtk.FileDialog(title="Open PDF", modal=True)
@@ -417,6 +737,18 @@ class RyopagesWindow(Adw.ApplicationWindow):
     def open_gfile(self, gfile):
         path_value = gfile.get_path()
         path = Path(path_value) if path_value else None
+
+        if (
+            self.document is not None
+            and path is not None
+            and self.file_path is not None
+            and path.expanduser().resolve() == self.file_path.expanduser().resolve()
+        ):
+            self._stack.set_visible_child_name("viewer")
+            self.status_label.set_label("PDF OPEN")
+            return True
+
+        self._save_position()
         try:
             document = Poppler.Document.new_from_gfile(gfile, None, None)
             page_count = document.get_n_pages()
@@ -427,24 +759,87 @@ class RyopagesWindow(Adw.ApplicationWindow):
             self.status_label.set_label("OPEN FAILED")
             return False
 
-        self.document = document
-        self.file_path = path
         metadata_title = (document.get_title() or "").strip()
-        self.document_title = metadata_title or (path.stem if path else "Untitled PDF")
-        self.page_index = 0
+        title = metadata_title or (path.stem if path else "Untitled PDF")
+        existing = self.library.get(path) if path is not None else None
+        record = None
+        if path is not None:
+            record = self.library.touch_opened(path, title, page_count)
+            ensure_thumbnail(record)
+
+        self._restoring = True
+        try:
+            self.document = document
+            self.file_path = path
+            self.document_title = title
+            if existing is not None and record is not None:
+                self.page_index = _clamp(
+                    int(record.get("last_page", 0) or 0), 0, page_count - 1
+                )
+                zoom_mode = record.get("zoom_mode", self.zoom_mode)
+                if zoom_mode in {"fit-width", "fit-page", "manual"}:
+                    self.zoom_mode = zoom_mode
+                self.zoom = _clamp(
+                    float(record.get("zoom", self.zoom) or self.zoom),
+                    MIN_ZOOM,
+                    MAX_ZOOM,
+                )
+                self._pending_scroll = (
+                    float(record.get("scroll_x", 0.0) or 0.0),
+                    float(record.get("scroll_y", 0.0) or 0.0),
+                )
+            else:
+                self.page_index = 0
+                self._pending_scroll = (0.0, 0.0)
+            self.effective_zoom = self.zoom
+            self._clear_search_state(clear_entry=True)
+        finally:
+            self._restoring = False
+
         self._stack.set_visible_child_name("viewer")
         self.set_title(f"{path.name if path else self.document_title} — {APP_NAME}")
         self.path_label.set_label(path.name if path else self.document_title)
-        self.status_label.set_label("PDF OPEN")
+        self.status_label.set_label("RESUMED" if existing else "PDF OPEN")
         self._refresh_document_labels()
+        self._refresh_library_views()
         self._refresh_controls()
         GLib.idle_add(self._after_open)
         return True
 
     def _after_open(self):
         self._update_canvas_size()
-        self._reset_scroll()
         self.canvas.queue_draw()
+        if self._pending_scroll is not None:
+            self._pending_scroll_attempts = 0
+            GLib.timeout_add(120, self._apply_pending_scroll)
+        else:
+            self._save_position()
+        return False
+
+    def _apply_pending_scroll(self):
+        if self._pending_scroll is None or self.document is None:
+            return False
+        self._update_canvas_size()
+        scroll_x, scroll_y = self._pending_scroll
+        vadjustment = self.scroller.get_vadjustment()
+        max_scroll_y = max(
+            vadjustment.get_lower(),
+            vadjustment.get_upper() - vadjustment.get_page_size(),
+        )
+        # The adjustment range lags the canvas content size by a layout pass;
+        # wait for it instead of clamping the resumed scroll to zero.
+        if scroll_y > max_scroll_y + 2 and self._pending_scroll_attempts < 12:
+            self._pending_scroll_attempts += 1
+            GLib.timeout_add(100, self._apply_pending_scroll)
+            return False
+        self._pending_scroll = None
+        self._restoring = True
+        try:
+            self._set_scroll(scroll_x, scroll_y)
+        finally:
+            self._restoring = False
+        self.canvas.queue_draw()
+        self._save_position()
         return False
 
     def _refresh_document_labels(self):
@@ -474,19 +869,74 @@ class RyopagesWindow(Adw.ApplicationWindow):
         except Exception:
             self.status_label.set_label(heading.upper())
 
-    # -- page and zoom controls -----------------------------------------
+    # -- resume -------------------------------------------------------------
+
+    def _schedule_save_position(self):
+        if self._restoring or self.document is None or self.file_path is None:
+            return
+        if self._save_timer is not None:
+            GLib.source_remove(self._save_timer)
+        self._save_timer = GLib.timeout_add(400, self._save_position_timer)
+
+    def _save_position_timer(self):
+        self._save_timer = None
+        self._save_position()
+        return False
+
+    def _save_position(self):
+        if (
+            self._restoring
+            or self._pending_scroll is not None
+            or self.document is None
+            or self.file_path is None
+        ):
+            return
+        if not hasattr(self, "scroller"):
+            return
+        self.library.update_position(
+            self.file_path,
+            page=self.page_index,
+            page_count=self.page_count(),
+            zoom_mode=self.zoom_mode,
+            zoom=self.zoom,
+            scroll_x=self.scroller.get_hadjustment().get_value(),
+            scroll_y=self.scroller.get_vadjustment().get_value(),
+        )
+
+    def _set_scroll(self, scroll_x, scroll_y):
+        hadjustment = self.scroller.get_hadjustment()
+        vadjustment = self.scroller.get_vadjustment()
+        hadjustment.set_value(
+            _clamp(scroll_x, hadjustment.get_lower(),
+                   max(hadjustment.get_lower(),
+                       hadjustment.get_upper() - hadjustment.get_page_size()))
+        )
+        vadjustment.set_value(
+            _clamp(scroll_y, vadjustment.get_lower(),
+                   max(vadjustment.get_lower(),
+                       vadjustment.get_upper() - vadjustment.get_page_size()))
+        )
+
+    # -- page and zoom controls -------------------------------------------
 
     def page_count(self):
         return self.document.get_n_pages() if self.document is not None else 0
 
-    def set_page(self, index):
+    def set_page(self, index, reset_scroll=True):
         if self.document is None:
             return
         self.page_index = _clamp(int(index), 0, self.page_count() - 1)
+        self._stack.set_visible_child_name("viewer")
         self._update_canvas_size()
-        self._reset_scroll()
+        if reset_scroll:
+            self._restoring = True
+            try:
+                self._reset_scroll()
+            finally:
+                self._restoring = False
         self._refresh_controls()
         self.canvas.queue_draw()
+        self._schedule_save_position()
 
     def previous_page(self):
         self.set_page(self.page_index - 1)
@@ -507,6 +957,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self._update_canvas_size()
         self._refresh_controls()
         self.canvas.queue_draw()
+        self._schedule_save_position()
 
     def set_zoom(self, value):
         self.zoom_mode = "manual"
@@ -515,6 +966,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self._update_canvas_size()
         self._refresh_controls()
         self.canvas.queue_draw()
+        self._schedule_save_position()
 
     def zoom_in(self):
         self.set_zoom(self.effective_zoom * 1.2)
@@ -610,6 +1062,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
             self.fit_width_button.set_active(self.zoom_mode == "fit-width")
             self.fit_page_button.set_active(self.zoom_mode == "fit-page")
             self._refresh_zoom_label()
+            self._refresh_search_controls()
             if has_document:
                 self.footer_page_label.set_label(
                     f"PAGE {self.page_index + 1} / {self.page_count()}  ·  "
@@ -620,7 +1073,189 @@ class RyopagesWindow(Adw.ApplicationWindow):
         finally:
             self._updating_controls = False
 
-    # -- rendering --------------------------------------------------------
+    # -- search -------------------------------------------------------------
+
+    def focus_search(self):
+        if not self._sidebar_scroll.get_visible():
+            self._sidebar_scroll.set_visible(True)
+        if self.document is not None:
+            self._stack.set_visible_child_name("viewer")
+        self.search_entry.grab_focus()
+        self.search_entry.select_region(0, -1)
+
+    def _on_search_changed(self, entry):
+        if self._search_timer is not None:
+            GLib.source_remove(self._search_timer)
+        query = entry.get_text()
+        if not query.strip():
+            self._clear_search_state(clear_entry=False)
+            self._refresh_controls()
+            self.canvas.queue_draw()
+            return
+        self._search_timer = GLib.timeout_add(
+            300, lambda: self._run_search(query, jump=True)
+        )
+
+    def _on_search_activate(self, entry):
+        query = entry.get_text().strip()
+        if query and query != self.search_query:
+            self._run_search(query, jump=True)
+        elif self.search_matches:
+            self.next_match()
+
+    def _on_search_key_pressed(self, _controller, keyval, _keycode, state):
+        key = (Gdk.keyval_name(keyval) or "").lower()
+        if key in {"return", "kp_enter"} and (state & Gdk.ModifierType.SHIFT_MASK):
+            self.previous_match()
+            return True
+        if key == "escape":
+            self.clear_search()
+            return True
+        return False
+
+    def _run_search(self, query, jump=True):
+        self._search_timer = None
+        query = query.strip()
+        if not query:
+            self._clear_search_state(clear_entry=False)
+            self._refresh_controls()
+            return False
+        if self.document is None:
+            self.status_label.set_label("OPEN A PDF TO SEARCH")
+            self.search_result_label.set_label("No document")
+            return False
+
+        matches = []
+        truncated = False
+        for page_index in range(self.page_count()):
+            page = self.document.get_page(page_index)
+            for rect in page.find_text(query):
+                matches.append(
+                    (page_index, float(rect.x1), float(rect.y1),
+                     float(rect.x2), float(rect.y2))
+                )
+                if len(matches) >= MAX_SEARCH_MATCHES:
+                    truncated = True
+                    break
+            if truncated:
+                break
+
+        self.search_query = query
+        self.search_matches = matches
+        self.search_truncated = truncated
+        if matches:
+            self.search_index = next(
+                (i for i, match in enumerate(matches) if match[0] >= self.page_index),
+                0,
+            )
+            self.status_label.set_label(
+                f"{len(matches)} MATCHES" + ("+" if truncated else "")
+            )
+            if jump:
+                self._go_to_match(self.search_index)
+            else:
+                self._refresh_controls()
+                self.canvas.queue_draw()
+        else:
+            self.search_index = -1
+            self.status_label.set_label("NO MATCHES")
+            self._refresh_controls()
+            self.canvas.queue_draw()
+        return False
+
+    def _refresh_search_controls(self):
+        if not hasattr(self, "search_result_label"):
+            return
+        has_matches = bool(self.search_matches)
+        self.search_prev_button.set_sensitive(has_matches)
+        self.search_next_button.set_sensitive(has_matches)
+        self.search_clear_button.set_sensitive(bool(self.search_query))
+        if has_matches:
+            suffix = "+" if self.search_truncated else ""
+            self.search_result_label.set_label(
+                f"{self.search_index + 1} / {len(self.search_matches)}{suffix}"
+            )
+        elif self.search_query:
+            self.search_result_label.set_label("0 matches")
+        else:
+            self.search_result_label.set_label("No search")
+
+    def _clear_search_state(self, clear_entry=False):
+        self.search_query = ""
+        self.search_matches = []
+        self.search_index = -1
+        self.search_truncated = False
+        if clear_entry and hasattr(self, "search_entry"):
+            self.search_entry.set_text("")
+
+    def clear_search(self):
+        self._clear_search_state(clear_entry=True)
+        self.status_label.set_label("SEARCH CLEARED" if self.document else "LIBRARY")
+        self._refresh_controls()
+        if hasattr(self, "canvas"):
+            self.canvas.queue_draw()
+
+    def next_match(self):
+        if not self.search_matches:
+            query = self.search_entry.get_text().strip()
+            if query:
+                self._run_search(query, jump=True)
+            return
+        self._go_to_match((self.search_index + 1) % len(self.search_matches))
+
+    def previous_match(self):
+        if not self.search_matches:
+            query = self.search_entry.get_text().strip()
+            if query:
+                self._run_search(query, jump=True)
+            return
+        self._go_to_match((self.search_index - 1) % len(self.search_matches))
+
+    def _go_to_match(self, index):
+        if not self.search_matches:
+            return
+        self.search_index = index % len(self.search_matches)
+        match = self.search_matches[self.search_index]
+        self.set_page(match[0], reset_scroll=False)
+        GLib.timeout_add(80, lambda: self._scroll_to_match(match))
+        self._refresh_controls()
+        self.canvas.queue_draw()
+
+    def _page_origin(self, width, height, scale, page_width, page_height):
+        rendered_width = page_width * scale
+        rendered_height = page_height * scale
+        x = max((width - rendered_width) / 2, PAGE_PADDING / 2)
+        if rendered_height + PAGE_PADDING <= height:
+            y = (height - rendered_height) / 2
+        else:
+            y = PAGE_PADDING / 2
+        return x, y
+
+    def _scroll_to_match(self, match):
+        if self.document is None:
+            return False
+        self._update_canvas_size()
+        page_width, page_height = self._current_page_size()
+        scale = self.effective_zoom
+        canvas_width = self.canvas.get_width() or self.scroller.get_width()
+        canvas_height = self.canvas.get_height() or self.scroller.get_height()
+        origin_x, origin_y = self._page_origin(
+            canvas_width, canvas_height, scale, page_width, page_height
+        )
+        _page, x1, _y1, _x2, y2 = match
+        # Poppler rectangles use PDF coordinates: origin at bottom-left.
+        rect_top = page_height - y2
+        target_x = origin_x + x1 * scale - self.scroller.get_width() * 0.25
+        target_y = origin_y + rect_top * scale - self.scroller.get_height() * 0.35
+        self._restoring = True
+        try:
+            self._set_scroll(target_x, target_y)
+        finally:
+            self._restoring = False
+        self._schedule_save_position()
+        return False
+
+    # -- rendering ----------------------------------------------------------
 
     def _queue_redraw(self):
         if hasattr(self, "canvas"):
@@ -654,11 +1289,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
 
         rendered_width = page_width * scale
         rendered_height = page_height * scale
-        x = max((width - rendered_width) / 2, PAGE_PADDING / 2)
-        if rendered_height + PAGE_PADDING <= height:
-            y = (height - rendered_height) / 2
-        else:
-            y = PAGE_PADDING / 2
+        x, y = self._page_origin(width, height, scale, page_width, page_height)
 
         palette = self.theme.palette
         shadow = _hex_rgba("#000000", 0.38)
@@ -678,13 +1309,39 @@ class RyopagesWindow(Adw.ApplicationWindow):
         page.render(cr)
         cr.restore()
 
+        self._draw_search_highlights(cr, x, y, scale, page_height, palette)
+
         border = _hex_rgba(palette.get("outlineVariant", "#394244"), 0.9)
         cr.set_source_rgba(border.red, border.green, border.blue, border.alpha)
         cr.set_line_width(1)
         _rounded_rect(cr, x + 0.5, y + 0.5, rendered_width - 1, rendered_height - 1, 2)
         cr.stroke()
 
-    # -- input ------------------------------------------------------------
+    def _draw_search_highlights(self, cr, origin_x, origin_y, scale, page_height, palette):
+        if not self.search_matches:
+            return
+        fill = _hex_rgba(palette.get("primary", "#80d0df"), 0.42)
+        current_fill = _hex_rgba(palette.get("primary", "#80d0df"), 0.62)
+        outline = _hex_rgba(palette.get("onPrimary", "#002c33"), 0.92)
+        for index, match in enumerate(self.search_matches):
+            page_index, x1, y1, x2, y2 = match
+            if page_index != self.page_index:
+                continue
+            rect_x = origin_x + min(x1, x2) * scale
+            rect_y = origin_y + (page_height - max(y1, y2)) * scale
+            rect_w = max(2.0, abs(x2 - x1) * scale)
+            rect_h = max(2.0, abs(y2 - y1) * scale)
+            colour = current_fill if index == self.search_index else fill
+            cr.set_source_rgba(colour.red, colour.green, colour.blue, colour.alpha)
+            _rounded_rect(cr, rect_x - 1, rect_y - 1, rect_w + 2, rect_h + 2, 2)
+            cr.fill()
+            if index == self.search_index:
+                cr.set_source_rgba(outline.red, outline.green, outline.blue, outline.alpha)
+                cr.set_line_width(2)
+                _rounded_rect(cr, rect_x - 1, rect_y - 1, rect_w + 2, rect_h + 2, 2)
+                cr.stroke()
+
+    # -- input --------------------------------------------------------------
 
     def toggle_sidebar(self):
         self._sidebar_scroll.set_visible(not self._sidebar_scroll.get_visible())
@@ -717,10 +1374,13 @@ class RyopagesWindow(Adw.ApplicationWindow):
         control = bool(state & Gdk.ModifierType.CONTROL_MASK)
         shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
         focus = self.get_focus()
-        editing = isinstance(focus, (Gtk.Entry, Gtk.Text))
+        editing = isinstance(focus, (Gtk.Entry, Gtk.Text, Gtk.SearchEntry))
 
         if control and key == "o":
             self.open_dialog()
+            return True
+        if control and key == "f":
+            self.focus_search()
             return True
         if control and key == "q":
             self.close()
@@ -728,8 +1388,17 @@ class RyopagesWindow(Adw.ApplicationWindow):
         if control and key == "backslash":
             self.toggle_sidebar()
             return True
+        if key == "f3":
+            self.previous_match() if shift else self.next_match()
+            return True
         if editing:
             return False
+        if key == "escape":
+            if self.search_query:
+                self.clear_search()
+            else:
+                self.show_shelf()
+            return True
         if control and key in {"plus", "equal", "kp_add"}:
             self.zoom_in()
             return True
@@ -770,6 +1439,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
         return True
 
     def _on_close_request(self, *_args):
+        self._save_position()
         self._state.update(
             {
                 "window_width": self.get_width(),

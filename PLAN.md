@@ -21,11 +21,14 @@
 - [x] Page navigation and zoom controls
 - [x] Desktop entry, icon and `ryopages` command
 
-### Phase 1 — daily reader
+### Phase 1 — recents, resume and search
 
-- Recents/library shelf with thumbnails
-- Resume page, zoom and scroll position per document
-- Text search with highlighted matches
+- [x] Recents/library shelf with thumbnails
+- [x] Resume page, zoom and scroll position per document
+- [x] Text search with highlighted matches
+
+### Phase 1.5 — reader depth
+
 - PDF outline/bookmarks sidebar
 - Continuous scroll and page thumbnails
 - Text selection and copy

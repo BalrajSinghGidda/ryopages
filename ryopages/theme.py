@@ -164,6 +164,76 @@ def css_for(p: dict) -> bytes:
         background: {p['background']};
     }}
     .rp-accent {{ color: {p['primary']}; }}
+    .rp-search {{
+        background: {p['surfaceContainerLow']};
+        border: 1px solid {p['outlineVariant']};
+        border-radius: 6px;
+        color: {p['onSurface']};
+        font-family: monospace;
+    }}
+    .rp-search:focus {{ border-color: {p['primary']}; }}
+    .rp-search-result {{
+        font-family: monospace;
+        font-size: 9pt;
+        color: {p['onSurfaceVariant']};
+    }}
+    .rp-recent-row {{
+        background: transparent;
+        border: none;
+        box-shadow: none;
+        border-radius: 4px;
+        padding: 6px 8px;
+        color: {p['onSurfaceVariant']};
+        font-size: 10pt;
+    }}
+    .rp-recent-row:hover {{
+        background: {p['surfaceContainerLow']};
+        color: {p['onSurface']};
+    }}
+    .rp-recent-page {{
+        font-family: monospace;
+        font-size: 8pt;
+        color: {p['outline']};
+    }}
+    .rp-shelf {{ padding: 28px 32px 36px 32px; }}
+    .rp-shelf-title {{
+        font-family: monospace;
+        font-size: 28pt;
+        font-weight: 700;
+        letter-spacing: 6px;
+        color: {p['onSurface']};
+    }}
+    .rp-card {{
+        background: {p['surfaceContainerLow']};
+        border: 1px solid {p['outlineVariant']};
+        border-radius: 8px;
+        padding: 12px;
+    }}
+    .rp-card:hover {{ border-color: {p['primary']}; }}
+    .rp-card-missing {{ opacity: 0.55; }}
+    .rp-card-main {{
+        background: transparent;
+        border: none;
+        box-shadow: none;
+        padding: 0;
+        color: {p['onSurface']};
+    }}
+    .rp-card-placeholder {{
+        font-size: 54pt;
+        font-weight: 700;
+        color: {p['primary']};
+        background: {p['surfaceContainer']};
+        border-radius: 6px;
+    }}
+    .rp-card-title {{ font-size: 11pt; font-weight: 700; color: {p['onSurface']}; }}
+    .rp-card-meta {{ font-size: 9pt; color: {p['onSurfaceVariant']}; }}
+    .rp-card-progress {{
+        font-family: monospace;
+        font-size: 8.5pt;
+        color: {p['primary']};
+    }}
+    .rp-card-remove {{ color: {p['outline']}; padding: 2px; }}
+    .rp-card-remove:hover {{ color: {p['error']}; }}
     scrollbar trough {{ background: {p['surfaceContainerLow']}; }}
     scrollbar slider {{
         background: {p['outlineVariant']};
