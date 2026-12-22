@@ -1635,7 +1635,10 @@ class RyopagesWindow(Adw.ApplicationWindow):
         context = cairo.Context(surface)
         context.set_source_rgb(1, 1, 1)
         context.paint()
-        context.scale(pixel_scale, pixel_scale)
+        # The surface device scale already maps logical units to device
+        # pixels; scaling the context by pixel_scale as well would render
+        # the page device_scale times too large and clip it.
+        context.scale(scale, scale)
         self.document.get_page(page_index).render(context)
         surface.flush()
 
