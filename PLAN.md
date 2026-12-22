@@ -1,0 +1,47 @@
+# Ryopages plan
+
+## Decisions
+
+- Name: **Ryopages** (chosen 2026-12-23, replacing the working name RyoRead).
+- Scope: **PDF-only v1**; EPUB later.
+- PDFs can live anywhere. Design around open-from-anywhere plus a
+  recents/library index, not a fixed library folder.
+- Stack: Python + GTK4/libadwaita + Poppler, lithic/Ryofiles shape language,
+  live matugen palette from `~/.cache/ryoku/colors.json`, Geologica font.
+- Commit every change; push only at Balraj's go-ahead.
+
+## Phases
+
+### Phase 0 — scaffold and rendering proof
+
+- [x] Project scaffold, README and plan
+- [x] Lithic window with live palette watcher
+- [x] Open PDF via picker, drag/drop, CLI and desktop handler
+- [x] Poppler page rendering
+- [x] Page navigation and zoom controls
+- [x] Desktop entry, icon and `ryopages` command
+
+### Phase 1 — daily reader
+
+- Recents/library shelf with thumbnails
+- Resume page, zoom and scroll position per document
+- Text search with highlighted matches
+- PDF outline/bookmarks sidebar
+- Continuous scroll and page thumbnails
+- Text selection and copy
+
+### Phase 2 — study layer
+
+- Highlights and annotations with durable persistence
+- Send highlighted text / notes into Ryonotes
+- Bookmarks and reading progress
+
+### Phase 3 — EPUB
+
+- EPUB rendering, table of contents, font-size controls
+- Shared recents/resume model with PDFs
+
+### Later
+
+- Optional NPU semantic search over the library
+- Packaging for Ryostore/AUR once the app settles

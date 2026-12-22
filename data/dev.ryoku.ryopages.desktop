@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Ryopages
+Comment=PDF reader native to the Ryoku desktop
+Exec=/home/balraj/.local/bin/ryopages %f
+Icon=dev.ryoku.ryopages
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;
+StartupWMClass=dev.ryoku.ryopages
