@@ -194,6 +194,42 @@ def css_for(p: dict) -> bytes:
         font-size: 8pt;
         color: {p['outline']};
     }}
+    .rp-thumbnail-scroll {{
+        background: {p['surfaceContainerLow']};
+        border: 1px solid {p['outlineVariant']};
+        border-radius: 6px;
+        padding: 6px;
+    }}
+    .rp-thumbnail-button {{
+        background: transparent;
+        border: none;
+        box-shadow: none;
+        padding: 4px;
+        border-radius: 6px;
+    }}
+    .rp-thumbnail-button:hover {{ background: {p['surfaceContainer']}; }}
+    .rp-thumbnail-card {{
+        background: {p['surface']};
+        border: 1px solid {p['outlineVariant']};
+        border-radius: 5px;
+        padding: 5px;
+    }}
+    .rp-thumbnail-active .rp-thumbnail-card {{
+        border: 2px solid {p['primary']};
+        background: {p['primaryContainer']};
+    }}
+    .rp-thumbnail-placeholder {{
+        font-size: 28pt;
+        font-weight: 700;
+        color: {p['primary']};
+        background: {p['surfaceContainer']};
+        border-radius: 4px;
+    }}
+    .rp-thumbnail-page {{
+        font-family: monospace;
+        font-size: 8.5pt;
+        color: {p['onSurfaceVariant']};
+    }}
     .rp-search {{
         background: {p['surfaceContainerLow']};
         border: 1px solid {p['outlineVariant']};

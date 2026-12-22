@@ -36,6 +36,8 @@ def cache_dir() -> Path:
 
 LIBRARY_PATH = data_dir() / "library.json"
 THUMBNAIL_DIR = cache_dir() / "thumbnails"
+PAGE_THUMBNAIL_DIR = cache_dir() / "page-thumbnails"
+PAGE_THUMBNAIL_WIDTH = 160
 
 
 def _now() -> float:
@@ -206,6 +208,59 @@ def ensure_thumbnail(record: dict):
         context.scale(scale, scale)
         page.render(context)
         THUMBNAIL_DIR.mkdir(parents=True, exist_ok=True)
+        tmp_path = thumbnail.with_suffix(".png.tmp")
+        surface.write_to_png(str(tmp_path))
+        tmp_path.replace(thumbnail)
+        return thumbnail
+    except Exception:
+        return None
+
+
+def _document_cache_key(path: Path) -> str:
+    try:
+        stat = path.stat()
+        identity = f"{path.expanduser().resolve()}|{stat.st_size}|{stat.st_mtime_ns}"
+    except Exception:
+        identity = str(path.expanduser())
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+
+
+def page_thumbnail_path(path: Path, page_index: int) -> Path:
+    return (
+        PAGE_THUMBNAIL_DIR
+        / _document_cache_key(path)
+        / f"page-{page_index + 1:04d}.png"
+    )
+
+
+def ensure_page_thumbnail(path: Path, page_index: int):
+    """Render/cache one page thumbnail; return its Path or None."""
+    source = Path(path).expanduser()
+    if not source.is_file() or page_index < 0:
+        return None
+    thumbnail = page_thumbnail_path(source, page_index)
+    if thumbnail.is_file() and thumbnail.stat().st_size > 0:
+        return thumbnail
+    try:
+        document = Poppler.Document.new_from_gfile(
+            Gio.File.new_for_path(str(source)), None, None
+        )
+        if page_index >= document.get_n_pages():
+            return None
+        page = document.get_page(page_index)
+        page_width, page_height = page.get_size()
+        if page_width <= 0 or page_height <= 0:
+            return None
+        scale = PAGE_THUMBNAIL_WIDTH / page_width
+        width = max(1, int(round(page_width * scale)))
+        height = max(1, int(round(page_height * scale)))
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
+        context = cairo.Context(surface)
+        context.set_source_rgb(1, 1, 1)
+        context.paint()
+        context.scale(scale, scale)
+        page.render(context)
+        thumbnail.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = thumbnail.with_suffix(".png.tmp")
         surface.write_to_png(str(tmp_path))
         tmp_path.replace(thumbnail)

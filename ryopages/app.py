@@ -4,7 +4,8 @@ Phase 0 proved native Poppler rendering.  Phase 1 added the daily-reader
 layer: a recents/library shelf for PDFs that live anywhere, per-document
 resume (page, zoom and scroll), and full-text search with highlighted
 matches.  Phase 1.5 adds continuous scroll with virtualized page rendering
-and a PDF outline/bookmarks sidebar.
+and a PDF outline/bookmarks sidebar.  Phase 1.6 adds sidebar page
+thumbnails and drag text selection with copy.
 """
 
 import bisect
@@ -24,7 +25,7 @@ gi.require_version("Poppler", "0.18")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango, Poppler
 
-from .library import LibraryStore, ensure_thumbnail
+from .library import LibraryStore, ensure_page_thumbnail, ensure_thumbnail
 from .state import load_state, save_state
 from .theme import ThemeWatcher
 
@@ -133,6 +134,15 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self.active_outline_id = None
         self._page_surface_cache = OrderedDict()
         self._page_surface_scale = None
+        self.thumbnail_rows = {}
+        self.thumbnail_pictures = {}
+        self._thumbnail_generation = 0
+        self._thumbnail_queue = []
+        self.selection_start = None
+        self.selection_end = None
+        self.selection_style = Poppler.SelectionStyle.GLYPH
+        self.selected_text = ""
+        self._drag_start_point = None
 
         self.search_query = ""
         self.search_matches = []
@@ -297,7 +307,35 @@ class RyopagesWindow(Adw.ApplicationWindow):
         )
         box.append(self.outline_empty_label)
 
-        box.append(self._section("03", "NAVIGATE", "頁"))
+        box.append(self._section("03", "PAGES", "画"))
+        self.thumbnail_scroll = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+            css_classes=["rp-thumbnail-scroll"],
+        )
+        self.thumbnail_scroll.set_size_request(-1, 300)
+        self.thumbnail_flow = Gtk.FlowBox(
+            homogeneous=False,
+            column_spacing=8,
+            row_spacing=8,
+            min_children_per_line=2,
+            max_children_per_line=2,
+            selection_mode=Gtk.SelectionMode.NONE,
+            valign=Gtk.Align.START,
+            halign=Gtk.Align.START,
+            hexpand=False,
+        )
+        self.thumbnail_scroll.set_child(self.thumbnail_flow)
+        box.append(self.thumbnail_scroll)
+        self.thumbnail_empty_label = Gtk.Label(
+            label="Open a PDF to see page thumbnails",
+            xalign=0,
+            wrap=True,
+            css_classes=["rp-hint"],
+        )
+        box.append(self.thumbnail_empty_label)
+
+        box.append(self._section("04", "NAVIGATE", "頁"))
         nav_row = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL,
             spacing=6,
@@ -341,7 +379,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
             css_classes=["rp-hint"],
         ))
 
-        box.append(self._section("04", "VIEW", "見"))
+        box.append(self._section("05", "VIEW", "見"))
         zoom_row = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL,
             spacing=6,
@@ -400,7 +438,24 @@ class RyopagesWindow(Adw.ApplicationWindow):
         actual_button.connect("clicked", lambda *_: self.set_zoom(1.0))
         box.append(actual_button)
 
-        box.append(self._section("05", "SEARCH", "探"))
+        self.copy_selection_button = Gtk.Button(
+            label="COPY SELECTED TEXT",
+            css_classes=["rp-button"],
+            tooltip_text="Copy selected text (Ctrl+C). Drag on a page to select; double-click a word, triple-click a line.",
+        )
+        self.copy_selection_button.connect(
+            "clicked", lambda *_: self.copy_selected_text()
+        )
+        box.append(self.copy_selection_button)
+        self.selection_label = Gtk.Label(
+            label="Drag on a page to select text",
+            xalign=0,
+            wrap=True,
+            css_classes=["rp-hint"],
+        )
+        box.append(self.selection_label)
+
+        box.append(self._section("06", "SEARCH", "探"))
         self.search_entry = Gtk.SearchEntry(
             placeholder_text="Search text",
             css_classes=["rp-search"],
@@ -447,7 +502,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
         search_row.append(self.search_clear_button)
         box.append(search_row)
 
-        box.append(self._section("06", "LIBRARY", "棚"))
+        box.append(self._section("07", "LIBRARY", "棚"))
         shelf_button = Gtk.Button(label="OPEN SHELF", css_classes=["rp-button"])
         shelf_button.connect("clicked", lambda *_: self.show_shelf())
         box.append(shelf_button)
@@ -466,7 +521,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
         spacer = Gtk.Box(vexpand=True)
         box.append(spacer)
         box.append(Gtk.Label(
-            label="PDF ONLY · PHASE 1.5",
+            label="PDF ONLY · PHASE 1.6",
             xalign=0,
             css_classes=["rp-hint", "rp-mono"],
         ))
@@ -539,6 +594,17 @@ class RyopagesWindow(Adw.ApplicationWindow):
         )
         self.canvas.set_draw_func(self._draw_page)
         self.canvas.connect("resize", self._on_canvas_resize)
+        self.canvas.set_cursor_from_name("text")
+        drag = Gtk.GestureDrag.new()
+        drag.set_button(1)
+        drag.connect("drag-begin", self._on_selection_drag_begin)
+        drag.connect("drag-update", self._on_selection_drag_update)
+        drag.connect("drag-end", self._on_selection_drag_end)
+        self.canvas.add_controller(drag)
+        click = Gtk.GestureClick.new()
+        click.set_button(1)
+        click.connect("pressed", self._on_canvas_click)
+        self.canvas.add_controller(click)
 
         self.scroller = Gtk.ScrolledWindow(
             hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
@@ -847,6 +913,9 @@ class RyopagesWindow(Adw.ApplicationWindow):
                 self._pending_scroll_is_continuous = True
             self.effective_zoom = self.zoom
             self._clear_search_state(clear_entry=True)
+            self.selection_start = None
+            self.selection_end = None
+            self.selected_text = ""
         finally:
             self._restoring = False
 
@@ -856,6 +925,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self.status_label.set_label("RESUMED" if existing else "PDF OPEN")
         self._refresh_document_labels()
         self._refresh_outline()
+        self._refresh_thumbnails()
         self._refresh_library_views()
         self._refresh_controls()
         GLib.idle_add(self._after_open)
@@ -996,6 +1066,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
             self._scroll_to(target_y=target_y)
         self._refresh_controls()
         self._update_outline_active()
+        self._update_active_thumbnail(force=True)
         self.canvas.queue_draw()
         self._schedule_save_position()
 
@@ -1166,6 +1237,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
             if page_index != self.page_index:
                 self.page_index = page_index
                 self._refresh_controls()
+                self._update_active_thumbnail(force=True)
             self._update_outline_active()
         self._schedule_save_position()
 
@@ -1231,6 +1303,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
             self.fit_page_button.set_active(self.zoom_mode == "fit-page")
             self._refresh_zoom_label()
             self._refresh_search_controls()
+            self._refresh_selection_controls()
             if has_document:
                 self.footer_page_label.set_label(
                     f"PAGE {self.page_index + 1} / {self.page_count()}  ·  "
@@ -1429,6 +1502,337 @@ class RyopagesWindow(Adw.ApplicationWindow):
             else:
                 row.remove_css_class("rp-outline-active")
 
+    # -- page thumbnails ------------------------------------------------------
+
+    def _refresh_thumbnails(self):
+        if not hasattr(self, "thumbnail_flow"):
+            return
+        self._thumbnail_generation += 1
+        generation = self._thumbnail_generation
+        self._clear_box(self.thumbnail_flow)
+        self.thumbnail_rows = {}
+        self.thumbnail_pictures = {}
+        self._thumbnail_queue = []
+        has_document = self.document is not None and self.file_path is not None
+        self.thumbnail_scroll.set_visible(has_document)
+        self.thumbnail_empty_label.set_visible(not has_document)
+        if not has_document:
+            return
+
+        for page_index in range(self.page_count()):
+            card = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL,
+                spacing=4,
+                css_classes=["rp-thumbnail-card"],
+            )
+            placeholder = Gtk.Label(
+                label="頁",
+                css_classes=["rp-thumbnail-placeholder"],
+            )
+            placeholder.set_size_request(82, 116)
+            card.append(placeholder)
+            card.append(Gtk.Label(
+                label=str(page_index + 1),
+                halign=Gtk.Align.CENTER,
+                css_classes=["rp-thumbnail-page"],
+            ))
+            button = Gtk.Button(css_classes=["rp-thumbnail-button"])
+            button.set_child(card)
+            button.set_tooltip_text(f"Go to page {page_index + 1}")
+            button.connect(
+                "clicked",
+                lambda *_args, index=page_index: self.set_page(index),
+            )
+            flow_child = Gtk.FlowBoxChild()
+            flow_child.set_child(button)
+            flow_child.set_halign(Gtk.Align.START)
+            flow_child.set_valign(Gtk.Align.START)
+            flow_child.set_hexpand(False)
+            self.thumbnail_flow.append(flow_child)
+            self.thumbnail_rows[page_index] = flow_child
+            self.thumbnail_pictures[page_index] = placeholder
+            self._thumbnail_queue.append(page_index)
+
+        self._update_active_thumbnail(force=True)
+        GLib.idle_add(lambda: self._generate_thumbnails(generation))
+
+    def _generate_thumbnails(self, generation):
+        if generation != self._thumbnail_generation:
+            return False
+        if self.document is None or self.file_path is None:
+            return False
+        # Render a few at a time so opening a long PDF stays responsive;
+        # cached thumbnails make later opens instant.
+        for _ in range(3):
+            if not self._thumbnail_queue:
+                return False
+            page_index = self._thumbnail_queue.pop(0)
+            thumbnail = ensure_page_thumbnail(self.file_path, page_index)
+            if thumbnail is None:
+                continue
+            try:
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                    str(thumbnail), 82, 116, True
+                )
+            except Exception:
+                continue
+            placeholder = self.thumbnail_pictures.get(page_index)
+            if placeholder is None:
+                continue
+            picture = Gtk.Picture.new_for_pixbuf(pixbuf)
+            picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+            picture.set_can_shrink(True)
+            picture.set_size_request(82, 116)
+            parent = placeholder.get_parent()
+            if parent is not None:
+                parent.remove(placeholder)
+                parent.prepend(picture)
+                self.thumbnail_pictures[page_index] = picture
+        if self._thumbnail_queue:
+            GLib.idle_add(lambda: self._generate_thumbnails(generation))
+        return False
+
+    def _update_active_thumbnail(self, force=False):
+        if not self.thumbnail_rows:
+            return
+        for page_index, row in self.thumbnail_rows.items():
+            if page_index == self.page_index:
+                row.add_css_class("rp-thumbnail-active")
+            else:
+                row.remove_css_class("rp-thumbnail-active")
+        if force:
+            GLib.idle_add(self._scroll_active_thumbnail_into_view)
+
+    def _scroll_active_thumbnail_into_view(self):
+        row = self.thumbnail_rows.get(self.page_index)
+        if row is None or not hasattr(self, "thumbnail_scroll"):
+            return False
+        try:
+            _ok, _x, y = row.translate_coordinates(self.thumbnail_flow, 0, 0)
+        except Exception:
+            return False
+        adjustment = self.thumbnail_scroll.get_vadjustment()
+        row_height = row.get_height() or 150
+        view_top = adjustment.get_value()
+        view_bottom = view_top + adjustment.get_page_size()
+        if y < view_top:
+            adjustment.set_value(max(adjustment.get_lower(), y - 8))
+        elif y + row_height > view_bottom:
+            adjustment.set_value(y + row_height - adjustment.get_page_size() + 8)
+        return False
+
+    # -- text selection ---------------------------------------------------------
+
+    def _canvas_point_to_page(self, x, y):
+        if self.document is None or not self.page_offsets:
+            return None
+        page_index = self._page_at_position(y)
+        # If the point is in a gap, snap to the nearest page edge.
+        if y < self.page_offsets[page_index]:
+            if page_index > 0:
+                previous_bottom = (
+                    self.page_offsets[page_index - 1]
+                    + self.page_rendered_heights[page_index - 1]
+                )
+                if y - previous_bottom < self.page_offsets[page_index] - y:
+                    page_index -= 1
+        page_width, page_height = self.page_sizes[page_index]
+        scale = max(self.effective_zoom, 0.01)
+        canvas_width = self.canvas.get_width() or self.scroller.get_width()
+        origin_x = self._page_x(canvas_width, page_width, scale)
+        pdf_x = _clamp((x - origin_x) / scale, 0.0, page_width)
+        pdf_y = _clamp(
+            (y - self.page_offsets[page_index]) / scale, 0.0, page_height
+        )
+        return (page_index, float(pdf_x), float(pdf_y))
+
+    def _on_selection_drag_begin(self, _gesture, start_x, start_y):
+        self._drag_start_point = (start_x, start_y)
+        point = self._canvas_point_to_page(start_x, start_y)
+        if point is None:
+            return
+        self.selection_start = point
+        self.selection_end = point
+        self.selection_style = Poppler.SelectionStyle.GLYPH
+        self.selected_text = ""
+        self._refresh_selection_controls()
+        self.canvas.queue_draw()
+
+    def _on_selection_drag_update(self, _gesture, offset_x, offset_y):
+        if self._drag_start_point is None:
+            return
+        start_x, start_y = self._drag_start_point
+        point = self._canvas_point_to_page(start_x + offset_x, start_y + offset_y)
+        if point is None:
+            return
+        self.selection_end = point
+        self._update_selected_text()
+        self.canvas.queue_draw()
+
+    def _on_selection_drag_end(self, _gesture, offset_x, offset_y):
+        if self._drag_start_point is not None:
+            start_x, start_y = self._drag_start_point
+            point = self._canvas_point_to_page(
+                start_x + offset_x, start_y + offset_y
+            )
+            if point is not None:
+                self.selection_end = point
+            if abs(offset_x) < 3 and abs(offset_y) < 3:
+                self.clear_selection()
+                self._drag_start_point = None
+                return
+        self._drag_start_point = None
+        self._update_selected_text()
+        if self.selected_text:
+            self.status_label.set_label(
+                f"SELECTED {len(self.selected_text)} CHARS"
+            )
+        self.canvas.queue_draw()
+
+    def _on_canvas_click(self, _gesture, n_press, x, y):
+        if n_press not in (2, 3):
+            return
+        point = self._canvas_point_to_page(x, y)
+        if point is None:
+            return
+        page_index, pdf_x, pdf_y = point
+        self.selection_style = (
+            Poppler.SelectionStyle.WORD
+            if n_press == 2
+            else Poppler.SelectionStyle.LINE
+        )
+        self.selection_start = (page_index, max(0.0, pdf_x - 1), max(0.0, pdf_y - 1))
+        self.selection_end = (page_index, pdf_x + 1, pdf_y + 1)
+        self._update_selected_text()
+        if self.selected_text:
+            self.status_label.set_label(
+                f"SELECTED {len(self.selected_text)} CHARS"
+            )
+        self.canvas.queue_draw()
+
+    def _selection_page_rect(self, page_index):
+        if self.selection_start is None or self.selection_end is None:
+            return None
+        start_page, start_x, start_y = self.selection_start
+        end_page, end_x, end_y = self.selection_end
+        # Normalize into reading order.
+        if (end_page, end_y, end_x) < (start_page, start_y, start_x):
+            start_page, start_x, start_y, end_page, end_x, end_y = (
+                end_page, end_x, end_y, start_page, start_x, start_y,
+            )
+        if page_index < start_page or page_index > end_page:
+            return None
+        page_width, page_height = self.page_sizes[page_index]
+        if start_page == end_page:
+            x1, x2 = sorted((start_x, end_x))
+            y1, y2 = sorted((start_y, end_y))
+            # Word/line clicks use a tiny rect; Poppler expands it.
+            if self.selection_style != Poppler.SelectionStyle.GLYPH:
+                x1, x2 = start_x, end_x
+                y1, y2 = start_y, end_y
+        elif page_index == start_page:
+            x1, y1, x2, y2 = start_x, start_y, page_width, page_height
+        elif page_index == end_page:
+            x1, y1, x2, y2 = 0.0, 0.0, end_x, end_y
+        else:
+            x1, y1, x2, y2 = 0.0, 0.0, page_width, page_height
+        rect = Poppler.Rectangle()
+        rect.x1, rect.y1, rect.x2, rect.y2 = (
+            float(x1), float(y1), float(x2), float(y2)
+        )
+        return rect
+
+    def _update_selected_text(self):
+        if self.document is None or self.selection_start is None:
+            self.selected_text = ""
+            self._refresh_selection_controls()
+            return
+        start_page = min(self.selection_start[0], self.selection_end[0])
+        end_page = max(self.selection_start[0], self.selection_end[0])
+        parts = []
+        for page_index in range(start_page, end_page + 1):
+            rect = self._selection_page_rect(page_index)
+            if rect is None:
+                continue
+            try:
+                text = self.document.get_page(page_index).get_selected_text(
+                    self.selection_style, rect
+                )
+            except Exception:
+                text = ""
+            if text and text.strip():
+                parts.append(text.strip())
+        self.selected_text = "\n".join(parts)
+        self._refresh_selection_controls()
+
+    def _refresh_selection_controls(self):
+        if not hasattr(self, "copy_selection_button"):
+            return
+        has_text = bool(self.selected_text)
+        self.copy_selection_button.set_sensitive(has_text)
+        if has_text:
+            self.selection_label.set_label(
+                f"{len(self.selected_text)} characters selected · Ctrl+C copies"
+            )
+        else:
+            self.selection_label.set_label("Drag on a page to select text")
+
+    def clear_selection(self):
+        self.selection_start = None
+        self.selection_end = None
+        self.selected_text = ""
+        self.selection_style = Poppler.SelectionStyle.GLYPH
+        self._refresh_selection_controls()
+        if hasattr(self, "canvas"):
+            self.canvas.queue_draw()
+
+    def select_current_page_text(self):
+        if self.document is None:
+            return
+        page_width, page_height = self.page_sizes[self.page_index]
+        self.selection_style = Poppler.SelectionStyle.GLYPH
+        self.selection_start = (self.page_index, 0.0, 0.0)
+        self.selection_end = (self.page_index, page_width, page_height)
+        self._update_selected_text()
+        if self.selected_text:
+            self.status_label.set_label(
+                f"SELECTED {len(self.selected_text)} CHARS"
+            )
+        self.canvas.queue_draw()
+
+    def copy_selected_text(self):
+        if not self.selected_text:
+            return False
+        display = Gdk.Display.get_default()
+        if display is None:
+            return False
+        clipboard = display.get_clipboard()
+        clipboard.set_content(
+            Gdk.ContentProvider.new_for_value(self.selected_text)
+        )
+        self.status_label.set_label("COPIED SELECTED TEXT")
+        return True
+
+    def _draw_selection_highlights(self, cr, page_index, origin_x, origin_y, scale, palette):
+        rect = self._selection_page_rect(page_index)
+        if rect is None or self.document is None:
+            return
+        try:
+            regions = self.document.get_page(page_index).get_selection_region(
+                1.0, self.selection_style, rect
+            )
+        except Exception:
+            return
+        fill = _hex_rgba(palette.get("primary", "#80d0df"), 0.45)
+        cr.set_source_rgba(fill.red, fill.green, fill.blue, fill.alpha)
+        for region in regions or []:
+            x = origin_x + min(region.x1, region.x2) * scale
+            y = origin_y + min(region.y1, region.y2) * scale
+            width = max(1.0, abs(region.x2 - region.x1) * scale)
+            height = max(1.0, abs(region.y2 - region.y1) * scale)
+            cr.rectangle(x, y, width, height)
+            cr.fill()
+
     # -- search -------------------------------------------------------------
 
     def focus_search(self):
@@ -1619,7 +2023,24 @@ class RyopagesWindow(Adw.ApplicationWindow):
                 device_scale = max(1, int(self.canvas.get_scale_factor()))
             except Exception:
                 device_scale = 1
-        key = (page_index, round(scale, 4), device_scale)
+        selection_rect = self._selection_page_rect(page_index)
+        overlay_key = (
+            tuple(
+                match for match in self.search_matches if match[0] == page_index
+            ),
+            self.search_index,
+            None
+            if selection_rect is None
+            else (
+                round(selection_rect.x1, 2),
+                round(selection_rect.y1, 2),
+                round(selection_rect.x2, 2),
+                round(selection_rect.y2, 2),
+                int(self.selection_style),
+            ),
+            self.theme.palette.get("primary"),
+        )
+        key = (page_index, round(scale, 4), device_scale, overlay_key)
         cached = self._page_surface_cache.get(key)
         if cached is not None:
             self._page_surface_cache.move_to_end(key)
@@ -1640,6 +2061,15 @@ class RyopagesWindow(Adw.ApplicationWindow):
         # the page device_scale times too large and clip it.
         context.scale(scale, scale)
         self.document.get_page(page_index).render(context)
+        # Bake search/selection highlights into the page surface at the
+        # origin; drawing them later at large document y-offsets can be
+        # clipped by the GTK/Cairo pipeline, like the glyph garbling was.
+        self._draw_search_highlights(
+            context, page_index, 0, 0, 1.0, page_height, self.theme.palette
+        )
+        self._draw_selection_highlights(
+            context, page_index, 0, 0, 1.0, self.theme.palette
+        )
         surface.flush()
 
         self._page_surface_cache[key] = surface
@@ -1690,10 +2120,6 @@ class RyopagesWindow(Adw.ApplicationWindow):
             )
             cr.paint()
             cr.restore()
-
-            self._draw_search_highlights(
-                cr, page_index, x, y, scale, page_height, palette
-            )
 
             border = _hex_rgba(palette.get("outlineVariant", "#394244"), 0.9)
             cr.set_source_rgba(border.red, border.green, border.blue, border.alpha)
@@ -1782,6 +2208,12 @@ class RyopagesWindow(Adw.ApplicationWindow):
         if control and key == "f":
             self.focus_search()
             return True
+        if control and key == "c" and not editing and self.selected_text:
+            self.copy_selected_text()
+            return True
+        if control and key == "a" and not editing:
+            self.select_current_page_text()
+            return True
         if control and key == "q":
             self.close()
             return True
@@ -1794,7 +2226,9 @@ class RyopagesWindow(Adw.ApplicationWindow):
         if editing:
             return False
         if key == "escape":
-            if self.search_query:
+            if self.selected_text or self.selection_start is not None:
+                self.clear_selection()
+            elif self.search_query:
                 self.clear_search()
             else:
                 self.show_shelf()

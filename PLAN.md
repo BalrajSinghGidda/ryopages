@@ -32,10 +32,10 @@
 - [x] PDF outline/bookmarks sidebar
 - [x] Continuous scroll with virtualized page rendering
 
-### Phase 1.6 — reader depth
+### Phase 1.6 — thumbnails and text selection
 
-- Page thumbnails
-- Text selection and copy
+- [x] Page thumbnails
+- [x] Text selection and copy
 
 ### Phase 2 — study layer
 

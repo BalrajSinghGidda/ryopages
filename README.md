@@ -23,6 +23,10 @@ anywhere on disk. There is no forced library folder.
   current page tracked as you scroll.
 - PDF outline/bookmarks sidebar with expand/collapse, page numbers,
   click-to-jump and active-section highlighting.
+- Sidebar page thumbnails, generated lazily and cached, with click-to-jump
+  and active-page highlighting that follows scrolling.
+- Text selection: drag across pages to select, double-click a word,
+  triple-click a line, `Ctrl+A` selects the current page, `Ctrl+C` copies.
 - Page navigation: sidebar controls, page-number entry, arrow keys,
   Page Up/Down, Space, Home/End.
 - Zoom: fit width, fit page, actual size, `Ctrl++` / `Ctrl+-` / `Ctrl+0`,
@@ -53,7 +57,7 @@ install -Dm644 data/dev.ryoku.ryopages.svg \
 
 ## Roadmap
 
-- **Next:** page thumbnails, text selection and copy.
+- **Next:** highlights/annotations and the Ryonotes tie-in.
 - **Phase 2:** highlights/annotations and the Ryonotes tie-in.
 - **Phase 3:** EPUB support.
 - **Later:** optional local NPU features such as semantic library search.
