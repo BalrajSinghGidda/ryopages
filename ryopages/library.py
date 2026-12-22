@@ -153,6 +153,7 @@ class LibraryStore:
                 "zoom": float(zoom),
                 "scroll_x": float(scroll_x),
                 "scroll_y": float(scroll_y),
+                "scroll_mode": "continuous",
                 "last_read": _now(),
             }
         )

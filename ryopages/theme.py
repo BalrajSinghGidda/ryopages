@@ -164,6 +164,36 @@ def css_for(p: dict) -> bytes:
         background: {p['background']};
     }}
     .rp-accent {{ color: {p['primary']}; }}
+    .rp-outline-scroll {{
+        background: {p['surfaceContainerLow']};
+        border: 1px solid {p['outlineVariant']};
+        border-radius: 6px;
+        padding: 4px;
+    }}
+    .rp-outline-row {{ border-radius: 4px; padding: 1px 2px; }}
+    .rp-outline-row:hover {{ background: {p['surfaceContainer']}; }}
+    .rp-outline-active {{ background: {p['primaryContainer']}; }}
+    .rp-outline-active label {{ color: {p['onPrimaryContainer']}; }}
+    .rp-outline-button {{
+        background: transparent;
+        border: none;
+        box-shadow: none;
+        padding: 5px 6px;
+        color: {p['onSurfaceVariant']};
+        font-size: 10pt;
+    }}
+    .rp-outline-toggle {{
+        color: {p['outline']};
+        font-family: monospace;
+        font-size: 10pt;
+        padding: 2px;
+        min-width: 16px;
+    }}
+    .rp-outline-page {{
+        font-family: monospace;
+        font-size: 8pt;
+        color: {p['outline']};
+    }}
     .rp-search {{
         background: {p['surfaceContainerLow']};
         border: 1px solid {p['outlineVariant']};

@@ -27,10 +27,14 @@
 - [x] Resume page, zoom and scroll position per document
 - [x] Text search with highlighted matches
 
-### Phase 1.5 — reader depth
+### Phase 1.5 — outline and continuous scroll
 
-- PDF outline/bookmarks sidebar
-- Continuous scroll and page thumbnails
+- [x] PDF outline/bookmarks sidebar
+- [x] Continuous scroll with virtualized page rendering
+
+### Phase 1.6 — reader depth
+
+- Page thumbnails
 - Text selection and copy
 
 ### Phase 2 — study layer

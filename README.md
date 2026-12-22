@@ -18,6 +18,11 @@ anywhere on disk. There is no forced library folder.
   position are remembered in a local library index.
 - Full-text search (`Ctrl+F`) with highlighted matches, match count,
   Enter/F3 for next and Shift+Enter/Shift+F3 for previous.
+- Continuous scroll through the whole document with virtualized rendering
+  (only visible pages are drawn), page-number labels in the gaps, and the
+  current page tracked as you scroll.
+- PDF outline/bookmarks sidebar with expand/collapse, page numbers,
+  click-to-jump and active-section highlighting.
 - Page navigation: sidebar controls, page-number entry, arrow keys,
   Page Up/Down, Space, Home/End.
 - Zoom: fit width, fit page, actual size, `Ctrl++` / `Ctrl+-` / `Ctrl+0`,
@@ -48,8 +53,7 @@ install -Dm644 data/dev.ryoku.ryopages.svg \
 
 ## Roadmap
 
-- **Next:** PDF outline/bookmarks sidebar, continuous scroll, page
-  thumbnails, text selection and copy.
+- **Next:** page thumbnails, text selection and copy.
 - **Phase 2:** highlights/annotations and the Ryonotes tie-in.
 - **Phase 3:** EPUB support.
 - **Later:** optional local NPU features such as semantic library search.

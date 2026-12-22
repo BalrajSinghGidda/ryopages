@@ -1,11 +1,13 @@
 """Ryopages: a lithic, Ryoku-native PDF reader.
 
-Phase 0 proved native Poppler rendering.  Phase 1 adds the daily-reader
+Phase 0 proved native Poppler rendering.  Phase 1 added the daily-reader
 layer: a recents/library shelf for PDFs that live anywhere, per-document
 resume (page, zoom and scroll), and full-text search with highlighted
-matches.
+matches.  Phase 1.5 adds continuous scroll with virtualized page rendering
+and a PDF outline/bookmarks sidebar.
 """
 
+import bisect
 import math
 import sys
 import time
@@ -27,6 +29,7 @@ from .theme import ThemeWatcher
 APP_ID = "dev.ryoku.ryopages"
 APP_NAME = "Ryopages"
 PAGE_PADDING = 64
+PAGE_GAP = 28
 MIN_ZOOM = 0.25
 MAX_ZOOM = 4.0
 MAX_SEARCH_MATCHES = 1000
@@ -117,6 +120,15 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self._search_timer = None
         self._pending_scroll = None
         self._pending_scroll_attempts = 0
+        self._pending_scroll_is_continuous = True
+        self.page_sizes = []
+        self.page_offsets = []
+        self.page_rendered_heights = []
+        self.document_height = 0
+        self.outline_entries = []
+        self.outline_rows = {}
+        self.outline_collapsed = set()
+        self.active_outline_id = None
 
         self.search_query = ""
         self.search_matches = []
@@ -260,7 +272,28 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self.doc_size_label = self._meta(box, "SIZE")
         self.doc_location_label = self._meta(box, "LOCATION")
 
-        box.append(self._section("02", "NAVIGATE", "頁"))
+        box.append(self._section("02", "OUTLINE", "目"))
+        self.outline_scroll = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+            css_classes=["rp-outline-scroll"],
+        )
+        self.outline_scroll.set_size_request(-1, 240)
+        self.outline_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=1,
+        )
+        self.outline_scroll.set_child(self.outline_box)
+        box.append(self.outline_scroll)
+        self.outline_empty_label = Gtk.Label(
+            label="No outline in this PDF",
+            xalign=0,
+            wrap=True,
+            css_classes=["rp-hint"],
+        )
+        box.append(self.outline_empty_label)
+
+        box.append(self._section("03", "NAVIGATE", "頁"))
         nav_row = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL,
             spacing=6,
@@ -304,7 +337,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
             css_classes=["rp-hint"],
         ))
 
-        box.append(self._section("03", "VIEW", "見"))
+        box.append(self._section("04", "VIEW", "見"))
         zoom_row = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL,
             spacing=6,
@@ -363,7 +396,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
         actual_button.connect("clicked", lambda *_: self.set_zoom(1.0))
         box.append(actual_button)
 
-        box.append(self._section("04", "SEARCH", "探"))
+        box.append(self._section("05", "SEARCH", "探"))
         self.search_entry = Gtk.SearchEntry(
             placeholder_text="Search text",
             css_classes=["rp-search"],
@@ -410,7 +443,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
         search_row.append(self.search_clear_button)
         box.append(search_row)
 
-        box.append(self._section("05", "LIBRARY", "棚"))
+        box.append(self._section("06", "LIBRARY", "棚"))
         shelf_button = Gtk.Button(label="OPEN SHELF", css_classes=["rp-button"])
         shelf_button.connect("clicked", lambda *_: self.show_shelf())
         box.append(shelf_button)
@@ -429,7 +462,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
         spacer = Gtk.Box(vexpand=True)
         box.append(spacer)
         box.append(Gtk.Label(
-            label="PDF ONLY · PHASE 1",
+            label="PDF ONLY · PHASE 1.5",
             xalign=0,
             css_classes=["rp-hint", "rp-mono"],
         ))
@@ -512,7 +545,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
         )
         self.scroller.set_child(self.canvas)
         self.scroller.get_vadjustment().connect(
-            "value-changed", lambda *_: self._schedule_save_position()
+            "value-changed", lambda *_: self._on_scroll_changed()
         )
         self.scroller.get_hadjustment().connect(
             "value-changed", lambda *_: self._schedule_save_position()
@@ -772,6 +805,17 @@ class RyopagesWindow(Adw.ApplicationWindow):
             self.document = document
             self.file_path = path
             self.document_title = title
+            self.page_sizes = []
+            for index in range(page_count):
+                page_width, page_height = document.get_page(index).get_size()
+                self.page_sizes.append((max(page_width, 1.0), max(page_height, 1.0)))
+            self.outline_entries = self._extract_outline(document)
+            self.outline_collapsed = {
+                entry["id"]
+                for entry in self.outline_entries
+                if entry["has_children"] and entry["depth"] >= 2 and not entry["is_open"]
+            }
+            self.active_outline_id = None
             if existing is not None and record is not None:
                 self.page_index = _clamp(
                     int(record.get("last_page", 0) or 0), 0, page_count - 1
@@ -788,9 +832,13 @@ class RyopagesWindow(Adw.ApplicationWindow):
                     float(record.get("scroll_x", 0.0) or 0.0),
                     float(record.get("scroll_y", 0.0) or 0.0),
                 )
+                self._pending_scroll_is_continuous = (
+                    record.get("scroll_mode") == "continuous"
+                )
             else:
                 self.page_index = 0
                 self._pending_scroll = (0.0, 0.0)
+                self._pending_scroll_is_continuous = True
             self.effective_zoom = self.zoom
             self._clear_search_state(clear_entry=True)
         finally:
@@ -801,6 +849,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self.path_label.set_label(path.name if path else self.document_title)
         self.status_label.set_label("RESUMED" if existing else "PDF OPEN")
         self._refresh_document_labels()
+        self._refresh_outline()
         self._refresh_library_views()
         self._refresh_controls()
         GLib.idle_add(self._after_open)
@@ -821,6 +870,13 @@ class RyopagesWindow(Adw.ApplicationWindow):
             return False
         self._update_canvas_size()
         scroll_x, scroll_y = self._pending_scroll
+        if not self._pending_scroll_is_continuous and self.page_offsets:
+            # Phase 1 saved scroll within a single page; Phase 1.5 scrolls
+            # the whole document, so translate it into document coordinates.
+            page_index = _clamp(self.page_index, 0, len(self.page_offsets) - 1)
+            scroll_y = self.page_offsets[page_index] + scroll_y
+            self._pending_scroll = (scroll_x, scroll_y)
+            self._pending_scroll_is_continuous = True
         vadjustment = self.scroller.get_vadjustment()
         max_scroll_y = max(
             vadjustment.get_lower(),
@@ -838,6 +894,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
             self._set_scroll(scroll_x, scroll_y)
         finally:
             self._restoring = False
+        self._on_scroll_changed()
         self.canvas.queue_draw()
         self._save_position()
         return False
@@ -928,13 +985,11 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self.page_index = _clamp(int(index), 0, self.page_count() - 1)
         self._stack.set_visible_child_name("viewer")
         self._update_canvas_size()
-        if reset_scroll:
-            self._restoring = True
-            try:
-                self._reset_scroll()
-            finally:
-                self._restoring = False
+        if reset_scroll and self.page_offsets:
+            target_y = self.page_offsets[self.page_index] - PAGE_PADDING / 2
+            self._scroll_to(target_y=target_y)
         self._refresh_controls()
+        self._update_outline_active()
         self.canvas.queue_draw()
         self._schedule_save_position()
 
@@ -952,20 +1007,49 @@ class RyopagesWindow(Adw.ApplicationWindow):
             return
         self.set_page(page_number - 1)
 
+    def _capture_reading_anchor(self):
+        if self.document is None or not self.page_offsets:
+            return None
+        viewport_height = self.scroller.get_height() or 800
+        probe = self.scroller.get_vadjustment().get_value() + viewport_height * 0.35
+        page_index = self._page_at_position(probe)
+        offset = self.page_offsets[page_index]
+        height = max(self.page_rendered_heights[page_index], 1.0)
+        fraction = _clamp((probe - offset) / height, 0.0, 1.0)
+        return (page_index, fraction)
+
+    def _restore_reading_anchor(self, anchor):
+        if anchor is None or not self.page_offsets:
+            return False
+        page_index, fraction = anchor
+        page_index = _clamp(page_index, 0, len(self.page_offsets) - 1)
+        viewport_height = self.scroller.get_height() or 800
+        target_y = (
+            self.page_offsets[page_index]
+            + fraction * self.page_rendered_heights[page_index]
+            - viewport_height * 0.35
+        )
+        self._scroll_to(target_y=target_y)
+        return False
+
     def set_zoom_mode(self, mode):
+        anchor = self._capture_reading_anchor()
         self.zoom_mode = mode
         self._update_canvas_size()
         self._refresh_controls()
         self.canvas.queue_draw()
+        GLib.timeout_add(60, lambda: self._restore_reading_anchor(anchor))
         self._schedule_save_position()
 
     def set_zoom(self, value):
+        anchor = self._capture_reading_anchor()
         self.zoom_mode = "manual"
         self.zoom = _clamp(float(value), MIN_ZOOM, MAX_ZOOM)
         self.effective_zoom = self.zoom
         self._update_canvas_size()
         self._refresh_controls()
         self.canvas.queue_draw()
+        GLib.timeout_add(60, lambda: self._restore_reading_anchor(anchor))
         self._schedule_save_position()
 
     def zoom_in(self):
@@ -975,64 +1059,136 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self.set_zoom(self.effective_zoom / 1.2)
 
     def _current_page_size(self):
-        if self.document is None:
-            return (612.0, 792.0)
-        page = self.document.get_page(self.page_index)
-        width, height = page.get_size()
-        return (max(width, 1.0), max(height, 1.0))
+        if self.page_sizes:
+            index = _clamp(self.page_index, 0, len(self.page_sizes) - 1)
+            return self.page_sizes[index]
+        return (612.0, 792.0)
 
-    def _update_canvas_size(self):
-        if not hasattr(self, "canvas"):
-            return False
-        if self.document is None:
-            self.canvas.set_content_width(0)
-            self.canvas.set_content_height(0)
-            return False
-
-        page_width, page_height = self._current_page_size()
-        viewport_width = self.scroller.get_width() or self.canvas.get_width()
-        viewport_height = self.scroller.get_height() or self.canvas.get_height()
-
+    def _compute_scale(self, viewport_width, viewport_height):
+        if not self.page_sizes:
+            return self.zoom
+        max_width = max(size[0] for size in self.page_sizes)
+        max_height = max(size[1] for size in self.page_sizes)
         if self.zoom_mode == "fit-width":
-            self.canvas.set_content_width(0)
             if viewport_width > PAGE_PADDING + 40:
-                self.effective_zoom = _clamp(
-                    (viewport_width - PAGE_PADDING) / page_width,
+                return _clamp(
+                    (viewport_width - PAGE_PADDING) / max_width,
                     MIN_ZOOM,
                     MAX_ZOOM,
                 )
-                self.canvas.set_content_height(
-                    int(math.ceil(page_height * self.effective_zoom + PAGE_PADDING))
-                )
-        elif self.zoom_mode == "fit-page":
-            self.canvas.set_content_width(0)
-            self.canvas.set_content_height(0)
+            return self.effective_zoom
+        if self.zoom_mode == "fit-page":
             if viewport_width > PAGE_PADDING and viewport_height > PAGE_PADDING:
-                self.effective_zoom = _clamp(
+                return _clamp(
                     min(
-                        (viewport_width - PAGE_PADDING) / page_width,
-                        (viewport_height - PAGE_PADDING) / page_height,
+                        (viewport_width - PAGE_PADDING) / max_width,
+                        (viewport_height - PAGE_PADDING) / max_height,
                     ),
                     MIN_ZOOM,
                     MAX_ZOOM,
                 )
-        else:
-            self.effective_zoom = self.zoom
+            return self.effective_zoom
+        return self.zoom
+
+    def _update_canvas_size(self):
+        if not hasattr(self, "canvas"):
+            return False
+        if self.document is None or not self.page_sizes:
+            self.canvas.set_content_width(0)
+            self.canvas.set_content_height(0)
+            self.page_offsets = []
+            self.page_rendered_heights = []
+            self.document_height = 0
+            return False
+
+        viewport_width = self.scroller.get_width() or self.canvas.get_width()
+        viewport_height = self.scroller.get_height() or self.canvas.get_height()
+        self.effective_zoom = self._compute_scale(viewport_width, viewport_height)
+        scale = self.effective_zoom
+
+        self.page_offsets = []
+        self.page_rendered_heights = []
+        y = PAGE_PADDING / 2
+        for _page_width, page_height in self.page_sizes:
+            rendered_height = page_height * scale
+            self.page_offsets.append(y)
+            self.page_rendered_heights.append(rendered_height)
+            y += rendered_height + PAGE_GAP
+        self.document_height = int(math.ceil(y - PAGE_GAP + PAGE_PADDING / 2))
+
+        if self.zoom_mode == "manual":
+            max_width = max(size[0] for size in self.page_sizes)
             self.canvas.set_content_width(
-                int(math.ceil(page_width * self.zoom + PAGE_PADDING))
+                int(math.ceil(max_width * scale + PAGE_PADDING))
             )
-            self.canvas.set_content_height(
-                int(math.ceil(page_height * self.zoom + PAGE_PADDING))
-            )
+        else:
+            self.canvas.set_content_width(0)
+        self.canvas.set_content_height(self.document_height)
         self._refresh_zoom_label()
         return False
 
     def _on_canvas_resize(self, _area, width, _height):
-        if self.document is None or self.zoom_mode != "fit-width":
+        if self.document is None or self.zoom_mode == "manual":
             return
         if width > 100 and abs(width - self._last_canvas_width) > 2:
+            anchor = self._capture_reading_anchor()
             self._last_canvas_width = width
             GLib.idle_add(self._update_canvas_size)
+            if anchor is not None:
+                GLib.timeout_add(80, lambda: self._restore_reading_anchor(anchor))
+
+    def _page_at_position(self, y):
+        if not self.page_offsets:
+            return 0
+        index = bisect.bisect_right(self.page_offsets, y) - 1
+        return _clamp(index, 0, len(self.page_offsets) - 1)
+
+    def _on_scroll_changed(self):
+        if self.document is not None and self.page_offsets and not self._restoring:
+            viewport_height = self.scroller.get_height() or 800
+            probe = (
+                self.scroller.get_vadjustment().get_value()
+                + viewport_height * 0.35
+            )
+            page_index = self._page_at_position(probe)
+            if page_index != self.page_index:
+                self.page_index = page_index
+                self._refresh_controls()
+            self._update_outline_active()
+        self._schedule_save_position()
+
+    def _scroll_to(self, target_x=None, target_y=None, attempts=0):
+        if not hasattr(self, "scroller"):
+            return False
+        vadjustment = self.scroller.get_vadjustment()
+        max_scroll_y = max(
+            vadjustment.get_lower(),
+            vadjustment.get_upper() - vadjustment.get_page_size(),
+        )
+        if (
+            target_y is not None
+            and target_y > max_scroll_y + 2
+            and attempts < 12
+            and self.document_height > vadjustment.get_upper()
+        ):
+            GLib.timeout_add(
+                80,
+                lambda: self._scroll_to(target_x, target_y, attempts + 1),
+            )
+            return False
+        current_x = self.scroller.get_hadjustment().get_value()
+        current_y = vadjustment.get_value()
+        self._restoring = True
+        try:
+            self._set_scroll(
+                current_x if target_x is None else target_x,
+                current_y if target_y is None else target_y,
+            )
+        finally:
+            self._restoring = False
+        self._on_scroll_changed()
+        self.canvas.queue_draw()
+        return False
 
     def _reset_scroll(self):
         if not hasattr(self, "scroller"):
@@ -1072,6 +1228,194 @@ class RyopagesWindow(Adw.ApplicationWindow):
                 self.footer_page_label.set_label("NO DOCUMENT")
         finally:
             self._updating_controls = False
+
+    # -- outline ------------------------------------------------------------
+
+    def _extract_outline(self, document):
+        entries = []
+        try:
+            iterator = Poppler.IndexIter.new(document)
+        except Exception:
+            return entries
+        if iterator is None:
+            return entries
+
+        def walk(iterable, depth, parent_id):
+            index = 0
+            while iterable is not None and len(entries) < 1000 and depth <= 8:
+                entry_id = f"{parent_id}.{index}" if parent_id else str(index)
+                title = ""
+                page_index = None
+                dest_top = None
+                dest_left = None
+                try:
+                    action = iterable.get_action()
+                    title = (action.any.title or "").strip()
+                    dest = action.goto_dest.dest
+                    if dest is not None and dest.page_num > 0:
+                        page_index = int(dest.page_num) - 1
+                        dest_top = float(dest.top) if dest.change_top else None
+                        dest_left = float(dest.left) if dest.change_left else None
+                except Exception:
+                    pass
+                try:
+                    child = iterable.get_child()
+                except Exception:
+                    child = None
+                entries.append(
+                    {
+                        "id": entry_id,
+                        "title": title or "Untitled section",
+                        "page": page_index,
+                        "top": dest_top,
+                        "left": dest_left,
+                        "depth": depth,
+                        "has_children": child is not None,
+                        "is_open": bool(iterable.is_open()),
+                    }
+                )
+                if child is not None:
+                    walk(child, depth + 1, entry_id)
+                index += 1
+                try:
+                    if not iterable.next():
+                        break
+                except Exception:
+                    break
+
+        walk(iterator, 0, "")
+        return entries
+
+    def _outline_visible_entries(self):
+        visible = []
+        collapsed_prefixes = []
+        for entry in self.outline_entries:
+            entry_id = entry["id"]
+            if any(
+                entry_id.startswith(prefix + ".")
+                for prefix in collapsed_prefixes
+            ):
+                continue
+            visible.append(entry)
+            if entry_id in self.outline_collapsed:
+                collapsed_prefixes.append(entry_id)
+        return visible
+
+    def _refresh_outline(self):
+        if not hasattr(self, "outline_box"):
+            return
+        self._clear_box(self.outline_box)
+        self.outline_rows = {}
+        has_outline = bool(self.outline_entries)
+        self.outline_scroll.set_visible(has_outline)
+        self.outline_empty_label.set_visible(not has_outline)
+        if self.document is None:
+            self.outline_empty_label.set_label("Open a PDF to see its outline")
+            return
+        if not has_outline:
+            self.outline_empty_label.set_label("No outline in this PDF")
+            return
+
+        for entry in self._outline_visible_entries():
+            row = Gtk.Box(
+                orientation=Gtk.Orientation.HORIZONTAL,
+                spacing=2,
+                css_classes=["rp-outline-row"],
+            )
+            row.set_margin_start(entry["depth"] * 14)
+            if entry["has_children"]:
+                toggle = Gtk.Button(
+                    label="▸" if entry["id"] in self.outline_collapsed else "▾",
+                    css_classes=["flat", "rp-outline-toggle"],
+                    tooltip_text="Expand/collapse section",
+                )
+                toggle.connect(
+                    "clicked",
+                    lambda *_args, entry_id=entry["id"]: self._toggle_outline(entry_id),
+                )
+                row.append(toggle)
+            else:
+                spacer = Gtk.Label(label="·", css_classes=["rp-outline-toggle"])
+                row.append(spacer)
+
+            title = Gtk.Label(
+                label=entry["title"],
+                xalign=0,
+                ellipsize=Pango.EllipsizeMode.END,
+                hexpand=True,
+            )
+            page_label = Gtk.Label(
+                label=str(entry["page"] + 1) if entry["page"] is not None else "",
+                css_classes=["rp-outline-page"],
+            )
+            content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            content.append(title)
+            content.append(page_label)
+            button = Gtk.Button(css_classes=["rp-outline-button"])
+            button.set_child(content)
+            button.set_hexpand(True)
+            button.set_tooltip_text(entry["title"])
+            button.set_sensitive(entry["page"] is not None)
+            button.connect(
+                "clicked",
+                lambda *_args, e=entry: self._jump_to_outline(e),
+            )
+            row.append(button)
+            self.outline_box.append(row)
+            self.outline_rows[entry["id"]] = row
+        self._update_outline_active(force=True)
+
+    def _toggle_outline(self, entry_id):
+        if entry_id in self.outline_collapsed:
+            self.outline_collapsed.remove(entry_id)
+        else:
+            self.outline_collapsed.add(entry_id)
+        self._refresh_outline()
+
+    def _outline_entry_position(self, entry):
+        page_index = entry.get("page")
+        if page_index is None or not self.page_offsets:
+            return None
+        page_index = _clamp(int(page_index), 0, len(self.page_offsets) - 1)
+        y = self.page_offsets[page_index]
+        dest_top = entry.get("top")
+        if dest_top:
+            page_height = self.page_sizes[page_index][1]
+            y += max(0.0, page_height - float(dest_top)) * self.effective_zoom
+        return y
+
+    def _jump_to_outline(self, entry):
+        position = self._outline_entry_position(entry)
+        if position is None:
+            return
+        self._stack.set_visible_child_name("viewer")
+        self.page_index = _clamp(
+            int(entry["page"]), 0, max(self.page_count() - 1, 0)
+        )
+        self._scroll_to(target_y=position - PAGE_PADDING / 2)
+        self._refresh_controls()
+        self._update_outline_active(force=True)
+        self.status_label.set_label("OUTLINE")
+        self._schedule_save_position()
+
+    def _update_outline_active(self, force=False):
+        if not self.outline_entries or not self.page_offsets:
+            return
+        viewport_height = self.scroller.get_height() or 800
+        probe = self.scroller.get_vadjustment().get_value() + viewport_height * 0.35
+        active_id = None
+        for entry in self.outline_entries:
+            position = self._outline_entry_position(entry)
+            if position is not None and position <= probe + 2:
+                active_id = entry["id"]
+        if not force and active_id == self.active_outline_id:
+            return
+        self.active_outline_id = active_id
+        for entry_id, row in self.outline_rows.items():
+            if entry_id == active_id:
+                row.add_css_class("rp-outline-active")
+            else:
+                row.remove_css_class("rp-outline-active")
 
     # -- search -------------------------------------------------------------
 
@@ -1216,42 +1560,30 @@ class RyopagesWindow(Adw.ApplicationWindow):
             return
         self.search_index = index % len(self.search_matches)
         match = self.search_matches[self.search_index]
-        self.set_page(match[0], reset_scroll=False)
-        GLib.timeout_add(80, lambda: self._scroll_to_match(match))
+        self.page_index = match[0]
+        GLib.timeout_add(40, lambda: self._scroll_to_match(match))
         self._refresh_controls()
         self.canvas.queue_draw()
 
-    def _page_origin(self, width, height, scale, page_width, page_height):
+    def _page_x(self, canvas_width, page_width, scale):
         rendered_width = page_width * scale
-        rendered_height = page_height * scale
-        x = max((width - rendered_width) / 2, PAGE_PADDING / 2)
-        if rendered_height + PAGE_PADDING <= height:
-            y = (height - rendered_height) / 2
-        else:
-            y = PAGE_PADDING / 2
-        return x, y
+        return max((canvas_width - rendered_width) / 2, PAGE_PADDING / 2)
 
     def _scroll_to_match(self, match):
-        if self.document is None:
+        if self.document is None or not self.page_offsets:
             return False
         self._update_canvas_size()
-        page_width, page_height = self._current_page_size()
+        page_index, x1, _y1, _x2, y2 = match
+        page_width, page_height = self.page_sizes[page_index]
         scale = self.effective_zoom
         canvas_width = self.canvas.get_width() or self.scroller.get_width()
-        canvas_height = self.canvas.get_height() or self.scroller.get_height()
-        origin_x, origin_y = self._page_origin(
-            canvas_width, canvas_height, scale, page_width, page_height
-        )
-        _page, x1, _y1, _x2, y2 = match
+        origin_x = self._page_x(canvas_width, page_width, scale)
+        origin_y = self.page_offsets[page_index]
         # Poppler rectangles use PDF coordinates: origin at bottom-left.
         rect_top = page_height - y2
         target_x = origin_x + x1 * scale - self.scroller.get_width() * 0.25
         target_y = origin_y + rect_top * scale - self.scroller.get_height() * 0.35
-        self._restoring = True
-        try:
-            self._set_scroll(target_x, target_y)
-        finally:
-            self._restoring = False
+        self._scroll_to(target_x=target_x, target_y=target_y)
         self._schedule_save_position()
         return False
 
@@ -1262,70 +1594,81 @@ class RyopagesWindow(Adw.ApplicationWindow):
             self.canvas.queue_draw()
 
     def _draw_page(self, _area, cr, width, height):
-        if self.document is None:
+        """Draw only the pages intersecting the visible clip (virtualized)."""
+        if self.document is None or not self.page_offsets:
             return
-        page = self.document.get_page(self.page_index)
-        page_width, page_height = page.get_size()
-        page_width = max(page_width, 1.0)
-        page_height = max(page_height, 1.0)
-
-        if self.zoom_mode == "fit-width":
-            scale = _clamp((width - PAGE_PADDING) / page_width, MIN_ZOOM, MAX_ZOOM)
-        elif self.zoom_mode == "fit-page":
-            scale = _clamp(
-                min(
-                    (width - PAGE_PADDING) / page_width,
-                    (height - PAGE_PADDING) / page_height,
-                ),
-                MIN_ZOOM,
-                MAX_ZOOM,
-            )
-        else:
-            scale = self.zoom
-
-        if abs(scale - self.effective_zoom) > 0.001:
-            self.effective_zoom = scale
-            GLib.idle_add(self._refresh_controls)
-
-        rendered_width = page_width * scale
-        rendered_height = page_height * scale
-        x, y = self._page_origin(width, height, scale, page_width, page_height)
-
+        if abs(height - self.document_height) > 2:
+            GLib.idle_add(self._update_canvas_size)
+        scale = self.effective_zoom
         palette = self.theme.palette
-        shadow = _hex_rgba("#000000", 0.38)
-        cr.set_source_rgba(shadow.red, shadow.green, shadow.blue, shadow.alpha)
-        _rounded_rect(cr, x + 7, y + 10, rendered_width, rendered_height, 3)
-        cr.fill()
+        try:
+            _clip_x1, clip_y1, _clip_x2, clip_y2 = cr.clip_extents()
+        except Exception:
+            clip_y1, clip_y2 = 0, height
 
-        cr.set_source_rgb(1, 1, 1)
-        _rounded_rect(cr, x, y, rendered_width, rendered_height, 2)
-        cr.fill()
+        for page_index, (page_width, page_height) in enumerate(self.page_sizes):
+            y = self.page_offsets[page_index]
+            rendered_width = page_width * scale
+            rendered_height = page_height * scale
+            if y + rendered_height < clip_y1 - PAGE_GAP:
+                continue
+            if y > clip_y2 + PAGE_GAP:
+                break
+            x = self._page_x(width, page_width, scale)
+            page = self.document.get_page(page_index)
 
-        cr.save()
-        _rounded_rect(cr, x, y, rendered_width, rendered_height, 2)
-        cr.clip()
-        cr.translate(x, y)
-        cr.scale(scale, scale)
-        page.render(cr)
-        cr.restore()
+            shadow = _hex_rgba("#000000", 0.38)
+            cr.set_source_rgba(shadow.red, shadow.green, shadow.blue, shadow.alpha)
+            _rounded_rect(cr, x + 7, y + 10, rendered_width, rendered_height, 3)
+            cr.fill()
 
-        self._draw_search_highlights(cr, x, y, scale, page_height, palette)
+            cr.set_source_rgb(1, 1, 1)
+            _rounded_rect(cr, x, y, rendered_width, rendered_height, 2)
+            cr.fill()
 
-        border = _hex_rgba(palette.get("outlineVariant", "#394244"), 0.9)
-        cr.set_source_rgba(border.red, border.green, border.blue, border.alpha)
-        cr.set_line_width(1)
-        _rounded_rect(cr, x + 0.5, y + 0.5, rendered_width - 1, rendered_height - 1, 2)
-        cr.stroke()
+            cr.save()
+            _rounded_rect(cr, x, y, rendered_width, rendered_height, 2)
+            cr.clip()
+            cr.translate(x, y)
+            cr.scale(scale, scale)
+            page.render(cr)
+            cr.restore()
 
-    def _draw_search_highlights(self, cr, origin_x, origin_y, scale, page_height, palette):
+            self._draw_search_highlights(
+                cr, page_index, x, y, scale, page_height, palette
+            )
+
+            border = _hex_rgba(palette.get("outlineVariant", "#394244"), 0.9)
+            cr.set_source_rgba(border.red, border.green, border.blue, border.alpha)
+            cr.set_line_width(1)
+            _rounded_rect(
+                cr, x + 0.5, y + 0.5, rendered_width - 1, rendered_height - 1, 2
+            )
+            cr.stroke()
+
+            label = _hex_rgba(palette.get("outline", "#7d9296"), 0.95)
+            cr.set_source_rgba(label.red, label.green, label.blue, label.alpha)
+            cr.select_font_face("monospace")
+            cr.set_font_size(11)
+            text = f"{page_index + 1} / {len(self.page_sizes)}"
+            extents = cr.text_extents(text)
+            cr.move_to(
+                x + rendered_width - extents.width,
+                y + rendered_height + 19,
+            )
+            cr.show_text(text)
+
+    def _draw_search_highlights(
+        self, cr, page_index, origin_x, origin_y, scale, page_height, palette
+    ):
         if not self.search_matches:
             return
         fill = _hex_rgba(palette.get("primary", "#80d0df"), 0.42)
         current_fill = _hex_rgba(palette.get("primary", "#80d0df"), 0.62)
         outline = _hex_rgba(palette.get("onPrimary", "#002c33"), 0.92)
         for index, match in enumerate(self.search_matches):
-            page_index, x1, y1, x2, y2 = match
-            if page_index != self.page_index:
+            match_page, x1, y1, x2, y2 = match
+            if match_page != page_index:
                 continue
             rect_x = origin_x + min(x1, x2) * scale
             rect_y = origin_y + (page_height - max(y1, y2)) * scale
