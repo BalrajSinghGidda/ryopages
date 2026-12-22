@@ -11,8 +11,10 @@ import bisect
 import math
 import sys
 import time
+from collections import OrderedDict
 from pathlib import Path
 
+import cairo
 import gi
 
 gi.require_version("Gtk", "4.0")
@@ -129,6 +131,8 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self.outline_rows = {}
         self.outline_collapsed = set()
         self.active_outline_id = None
+        self._page_surface_cache = OrderedDict()
+        self._page_surface_scale = None
 
         self.search_query = ""
         self.search_matches = []
@@ -809,6 +813,8 @@ class RyopagesWindow(Adw.ApplicationWindow):
             for index in range(page_count):
                 page_width, page_height = document.get_page(index).get_size()
                 self.page_sizes.append((max(page_width, 1.0), max(page_height, 1.0)))
+            self._page_surface_cache.clear()
+            self._page_surface_scale = None
             self.outline_entries = self._extract_outline(document)
             self.outline_collapsed = {
                 entry["id"]
@@ -1105,6 +1111,12 @@ class RyopagesWindow(Adw.ApplicationWindow):
         viewport_height = self.scroller.get_height() or self.canvas.get_height()
         self.effective_zoom = self._compute_scale(viewport_width, viewport_height)
         scale = self.effective_zoom
+        if (
+            self._page_surface_scale is not None
+            and abs(scale - self._page_surface_scale) > 0.001
+        ):
+            self._page_surface_cache.clear()
+        self._page_surface_scale = scale
 
         self.page_offsets = []
         self.page_rendered_heights = []
@@ -1593,6 +1605,47 @@ class RyopagesWindow(Adw.ApplicationWindow):
         if hasattr(self, "canvas"):
             self.canvas.queue_draw()
 
+    def _render_page_surface(self, page_index, scale):
+        """Render a page offscreen at the origin and cache the surface.
+
+        Rendering Poppler text directly at a large document y-offset can
+        garble glyphs in the GTK/Cairo pipeline; painting a cached page
+        surface into the continuous strip avoids that and makes scrolling
+        cheaper.
+        """
+        device_scale = 1
+        if hasattr(self, "canvas"):
+            try:
+                device_scale = max(1, int(self.canvas.get_scale_factor()))
+            except Exception:
+                device_scale = 1
+        key = (page_index, round(scale, 4), device_scale)
+        cached = self._page_surface_cache.get(key)
+        if cached is not None:
+            self._page_surface_cache.move_to_end(key)
+            return cached
+
+        page_width, page_height = self.page_sizes[page_index]
+        pixel_scale = scale * device_scale
+        width = max(1, int(math.ceil(page_width * pixel_scale)))
+        height = max(1, int(math.ceil(page_height * pixel_scale)))
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
+        if device_scale != 1:
+            surface.set_device_scale(device_scale, device_scale)
+        context = cairo.Context(surface)
+        context.set_source_rgb(1, 1, 1)
+        context.paint()
+        context.scale(pixel_scale, pixel_scale)
+        self.document.get_page(page_index).render(context)
+        surface.flush()
+
+        self._page_surface_cache[key] = surface
+        pixels = width * height
+        max_cached = 8 if pixels < 2_000_000 else 4 if pixels < 6_000_000 else 2
+        while len(self._page_surface_cache) > max_cached:
+            self._page_surface_cache.popitem(last=False)
+        return surface
+
     def _draw_page(self, _area, cr, width, height):
         """Draw only the pages intersecting the visible clip (virtualized)."""
         if self.document is None or not self.page_offsets:
@@ -1614,8 +1667,8 @@ class RyopagesWindow(Adw.ApplicationWindow):
                 continue
             if y > clip_y2 + PAGE_GAP:
                 break
-            x = self._page_x(width, page_width, scale)
-            page = self.document.get_page(page_index)
+            x = int(round(self._page_x(width, page_width, scale)))
+            y = int(round(y))
 
             shadow = _hex_rgba("#000000", 0.38)
             cr.set_source_rgba(shadow.red, shadow.green, shadow.blue, shadow.alpha)
@@ -1629,9 +1682,10 @@ class RyopagesWindow(Adw.ApplicationWindow):
             cr.save()
             _rounded_rect(cr, x, y, rendered_width, rendered_height, 2)
             cr.clip()
-            cr.translate(x, y)
-            cr.scale(scale, scale)
-            page.render(cr)
+            cr.set_source_surface(
+                self._render_page_surface(page_index, scale), x, y
+            )
+            cr.paint()
             cr.restore()
 
             self._draw_search_highlights(
