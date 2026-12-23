@@ -6,5 +6,5 @@ Exec=/home/balraj/.local/bin/ryopages %f
 Icon=dev.ryoku.ryopages
 Terminal=false
 Categories=Office;Viewer;
-MimeType=application/pdf;
+MimeType=application/pdf;application/epub+zip;
 StartupWMClass=dev.ryoku.ryopages

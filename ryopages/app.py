@@ -15,6 +15,7 @@ import sys
 import time
 from collections import OrderedDict
 from pathlib import Path
+from urllib.parse import urlparse
 
 import cairo
 import gi
@@ -26,6 +27,7 @@ gi.require_version("Poppler", "0.18")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango, Poppler
 
+from .epub import EpubBook
 from .highlights import (
     DEFAULT_COLOR,
     HIGHLIGHT_COLORS,
@@ -157,6 +159,15 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self.active_highlight_id = None
         self.highlight_color = DEFAULT_COLOR
         self.highlight_rows = {}
+        self.epub_book = None
+        self.epub_extract_dir = None
+        self.epub_font_scale = _clamp(
+            float(self._state.get("epub_font_scale", 1.0)), 0.6, 2.2
+        )
+        self._epub_resume_fraction = 0.0
+        self._epub_loading_resume = False
+        self.webview = None
+        self._webkit = None
 
         self.search_query = ""
         self.search_matches = []
@@ -183,6 +194,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self._stack = Gtk.Stack(hexpand=True, vexpand=True)
         self._stack.add_named(self._build_shelf(), "shelf")
         self._stack.add_named(self._build_viewer(), "viewer")
+        self._stack.add_named(self._build_epub_viewer(), "epub")
         self._stack.set_visible_child_name("shelf")
 
         self._paned.set_start_child(self._sidebar_scroll)
@@ -619,7 +631,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
         spacer = Gtk.Box(vexpand=True)
         box.append(spacer)
         box.append(Gtk.Label(
-            label="PDF ONLY · PHASE 2",
+            label="PDF + EPUB · PHASE 3",
             xalign=0,
             css_classes=["rp-hint", "rp-mono"],
         ))
@@ -913,10 +925,12 @@ class RyopagesWindow(Adw.ApplicationWindow):
     # -- opening documents ------------------------------------------------
 
     def open_dialog(self):
-        dialog = Gtk.FileDialog(title="Open PDF", modal=True)
+        dialog = Gtk.FileDialog(title="Open PDF or EPUB", modal=True)
         pdf_filter = Gtk.FileFilter(name="PDF documents")
         pdf_filter.add_mime_type("application/pdf")
         pdf_filter.add_pattern("*.pdf")
+        pdf_filter.add_mime_type("application/epub+zip")
+        pdf_filter.add_pattern("*.epub")
         filters = Gio.ListStore.new(Gtk.FileFilter)
         filters.append(pdf_filter)
         dialog.set_filters(filters)
@@ -933,11 +947,24 @@ class RyopagesWindow(Adw.ApplicationWindow):
             self.open_gfile(gfile)
 
     def open_path(self, path):
-        self.open_gfile(Gio.File.new_for_path(str(Path(path).expanduser())))
+        return self.open_gfile(
+            Gio.File.new_for_path(str(Path(path).expanduser()))
+        )
 
     def open_gfile(self, gfile):
         path_value = gfile.get_path()
         path = Path(path_value) if path_value else None
+        if path is not None and path.suffix.lower() == ".epub":
+            if (
+                self.epub_book is not None
+                and self.file_path is not None
+                and path.expanduser().resolve()
+                == self.file_path.expanduser().resolve()
+            ):
+                self._stack.set_visible_child_name("epub")
+                return True
+            return self.open_epub(path)
+        self.epub_book = None
 
         if (
             self.document is not None
@@ -1075,8 +1102,23 @@ class RyopagesWindow(Adw.ApplicationWindow):
         return False
 
     def _refresh_document_labels(self):
+        if self.epub_book is not None:
+            self.doc_title_label.set_label(self.document_title)
+            author = self.epub_book.author or "EPUB"
+            self.doc_file_label.set_label(author)
+            self.doc_pages_label.set_label(
+                f"{len(self.epub_book.chapters)} chapters"
+            )
+            if self.file_path and self.file_path.is_file():
+                self.doc_size_label.set_label(
+                    _format_size(self.file_path.stat().st_size)
+                )
+                self.doc_location_label.set_label(
+                    _display_path(self.file_path.parent)
+                )
+            return
         if self.document is None:
-            self.doc_title_label.set_label("No PDF open")
+            self.doc_title_label.set_label("No book open")
             self.doc_file_label.set_label("—")
             self.doc_pages_label.set_label("—")
             self.doc_size_label.set_label("—")
@@ -1116,6 +1158,9 @@ class RyopagesWindow(Adw.ApplicationWindow):
         return False
 
     def _save_position(self):
+        if self.epub_book is not None:
+            self._save_epub_position()
+            return
         if (
             self._restoring
             or self._pending_scroll is not None
@@ -1152,9 +1197,14 @@ class RyopagesWindow(Adw.ApplicationWindow):
     # -- page and zoom controls -------------------------------------------
 
     def page_count(self):
+        if self.epub_book is not None:
+            return len(self.epub_book.chapters)
         return self.document.get_n_pages() if self.document is not None else 0
 
     def set_page(self, index, reset_scroll=True):
+        if self.epub_book is not None:
+            self.goto_epub_chapter(index)
+            return
         if self.document is None:
             return
         self.page_index = _clamp(int(index), 0, self.page_count() - 1)
@@ -1218,6 +1268,13 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self._schedule_save_position()
 
     def set_zoom(self, value):
+        if self.epub_book is not None:
+            self.epub_font_scale = _clamp(float(value), 0.6, 2.2)
+            self.effective_zoom = self.epub_font_scale
+            self._apply_epub_style()
+            self._refresh_controls()
+            self._schedule_save_position()
+            return
         anchor = self._capture_reading_anchor()
         self.zoom_mode = "manual"
         self.zoom = _clamp(float(value), MIN_ZOOM, MAX_ZOOM)
@@ -1229,10 +1286,16 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self._schedule_save_position()
 
     def zoom_in(self):
-        self.set_zoom(self.effective_zoom * 1.2)
+        if self.epub_book is not None:
+            self.set_zoom(self.epub_font_scale * 1.12)
+        else:
+            self.set_zoom(self.effective_zoom * 1.2)
 
     def zoom_out(self):
-        self.set_zoom(self.effective_zoom / 1.2)
+        if self.epub_book is not None:
+            self.set_zoom(self.epub_font_scale / 1.12)
+        else:
+            self.set_zoom(self.effective_zoom / 1.2)
 
     def _current_page_size(self):
         if self.page_sizes:
@@ -1388,7 +1451,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
             return
         self._updating_controls = True
         try:
-            has_document = self.document is not None
+            has_document = self.document is not None or self.epub_book is not None
             self.prev_button.set_sensitive(has_document and self.page_index > 0)
             self.next_button.set_sensitive(
                 has_document and self.page_index < self.page_count() - 1
@@ -1403,7 +1466,15 @@ class RyopagesWindow(Adw.ApplicationWindow):
             self._refresh_zoom_label()
             self._refresh_search_controls()
             self._refresh_selection_controls()
-            if has_document:
+            if self.epub_book is not None:
+                progress = round(
+                    100 * (self.page_index + 1) / max(self.page_count(), 1)
+                )
+                self.footer_page_label.set_label(
+                    f"CHAPTER {self.page_index + 1} / {self.page_count()}  ·  "
+                    f"{progress}%  ·  FONT {round(self.epub_font_scale * 100)}%"
+                )
+            elif has_document:
                 self.footer_page_label.set_label(
                     f"PAGE {self.page_index + 1} / {self.page_count()}  ·  "
                     f"{round(self.effective_zoom * 100)}%"
@@ -1493,11 +1564,11 @@ class RyopagesWindow(Adw.ApplicationWindow):
         has_outline = bool(self.outline_entries)
         self.outline_scroll.set_visible(has_outline)
         self.outline_empty_label.set_visible(not has_outline)
-        if self.document is None:
-            self.outline_empty_label.set_label("Open a PDF to see its outline")
+        if self.document is None and self.epub_book is None:
+            self.outline_empty_label.set_label("Open a book to see its outline")
             return
         if not has_outline:
-            self.outline_empty_label.set_label("No outline in this PDF")
+            self.outline_empty_label.set_label("No outline in this book")
             return
 
         for entry in self._outline_visible_entries():
@@ -1569,6 +1640,12 @@ class RyopagesWindow(Adw.ApplicationWindow):
         return y
 
     def _jump_to_outline(self, entry):
+        if self.epub_book is not None:
+            if entry.get("page") is not None:
+                fragment = urlparse(entry.get("href", "")).fragment or None
+                self.goto_epub_chapter(entry["page"], fragment=fragment)
+                self.status_label.set_label("CONTENTS")
+            return
         position = self._outline_entry_position(entry)
         if position is None:
             return
@@ -1940,6 +2017,263 @@ class RyopagesWindow(Adw.ApplicationWindow):
             height = max(1.0, abs(region.y2 - region.y1) * scale)
             cr.rectangle(x, y, width, height)
             cr.fill()
+
+    # -- EPUB -----------------------------------------------------------------
+
+    def _build_epub_viewer(self):
+        self.epub_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL, hexpand=True, vexpand=True,
+            css_classes=["rp-viewer"],
+        )
+        self.epub_placeholder = Gtk.Label(
+            label="EPUB reader needs webkitgtk-6.0 installed",
+            halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER,
+            hexpand=True, vexpand=True, css_classes=["rp-hint"],
+        )
+        self.epub_box.append(self.epub_placeholder)
+        return self.epub_box
+
+    def _ensure_webview(self):
+        if self.webview is not None:
+            return self.webview
+        try:
+            gi.require_version("WebKit", "6.0")
+            from gi.repository import WebKit
+        except Exception:
+            return None
+        self._webkit = WebKit
+        self.webview = WebKit.WebView(hexpand=True, vexpand=True)
+        settings = self.webview.get_settings()
+        settings.set_enable_javascript(True)
+        settings.set_enable_developer_extras(False)
+        self.webview.connect("decide-policy", self._on_epub_policy)
+        self.webview.connect("load-changed", self._on_epub_load_changed)
+        self.epub_box.remove(self.epub_placeholder)
+        self.epub_box.append(self.webview)
+        return self.webview
+
+    def _epub_css(self):
+        palette = self.theme.palette
+        return f"""
+            html {{ background: {palette.get('background', '#111')} !important; }}
+            body {{
+                background: {palette.get('background', '#111')} !important;
+                color: {palette.get('onSurface', '#eee')} !important;
+                font-family: Geologica, sans-serif !important;
+                font-size: {round(19 * self.epub_font_scale)}px !important;
+                line-height: 1.65 !important;
+                max-width: 42em !important;
+                margin: 0 auto !important;
+                padding: 2.2em 1.4em 4em !important;
+            }}
+            a {{ color: {palette.get('primary', '#80d0df')} !important; }}
+            img, svg {{ max-width: 100% !important; height: auto !important; }}
+            ::selection {{ background: {palette.get('primaryContainer', '#00454f')}; }}
+        """
+
+    def _apply_epub_style(self):
+        if self.webview is None:
+            return
+        manager = self.webview.get_user_content_manager()
+        manager.remove_all_style_sheets()
+        sheet = self._webkit.UserStyleSheet.new(
+            self._epub_css(),
+            self._webkit.UserContentInjectedFrames.ALL_FRAMES,
+            self._webkit.UserStyleLevel.USER,
+            None,
+            None,
+        )
+        manager.add_style_sheet(sheet)
+
+    def open_epub(self, path):
+        if self._ensure_webview() is None:
+            self._show_error(
+                "EPUB needs WebKitGTK",
+                "Install webkitgtk-6.0 (sudo pacman -S webkitgtk-6.0), "
+                "then reopen the book.",
+            )
+            self.status_label.set_label("EPUB NEEDS WEBKITGTK-6.0")
+            return False
+        self._save_position()
+        try:
+            book = EpubBook(path)
+            extract_dir = book.extract()
+        except Exception as error:
+            self._show_error("Could not open EPUB", str(error))
+            self.status_label.set_label("OPEN FAILED")
+            return False
+        existing = self.library.get(path)
+        record = self.library.touch_opened(
+            path, book.title, len(book.chapters)
+        )
+        self.document = None
+        self.epub_book = book
+        self.epub_extract_dir = extract_dir
+        self.file_path = path
+        self.document_title = book.title
+        self.page_sizes = []
+        self.page_offsets = []
+        self.highlights = []
+        self.active_highlight_id = None
+        self.doc_key = None
+        chapter = 0
+        self._epub_resume_fraction = 0.0
+        if existing is not None and record is not None:
+            chapter = _clamp(
+                int(record.get("last_page", 0) or 0), 0, len(book.chapters) - 1
+            )
+            self._epub_resume_fraction = _clamp(
+                float(record.get("scroll_y", 0.0) or 0.0), 0.0, 1.0
+            )
+        self.outline_entries = [
+            {
+                "id": str(index),
+                "title": entry["title"],
+                "page": book.chapter_index_for_href(entry["href"]),
+                "top": None,
+                "left": None,
+                "depth": entry.get("depth", 0),
+                "has_children": False,
+                "is_open": True,
+                "href": entry["href"],
+            }
+            for index, entry in enumerate(book.toc)
+        ]
+        self.outline_collapsed = set()
+        self.active_outline_id = None
+        self._clear_search_state(clear_entry=True)
+        self.clear_selection()
+        self._stack.set_visible_child_name("epub")
+        self.set_title(f"{path.name} — {APP_NAME}")
+        self.path_label.set_label(path.name)
+        self.status_label.set_label("RESUMED" if existing else "EPUB OPEN")
+        self._refresh_document_labels()
+        self._refresh_outline()
+        self._refresh_thumbnails()
+        self._refresh_highlights()
+        self._refresh_library_views()
+        self.goto_epub_chapter(chapter, resume=True)
+        return True
+
+    def goto_epub_chapter(self, index, fragment=None, resume=False):
+        if self.epub_book is None or self.webview is None:
+            return
+        index = _clamp(int(index), 0, len(self.epub_book.chapters) - 1)
+        self.page_index = index
+        self._stack.set_visible_child_name("epub")
+        chapter_file = self.epub_book.chapter_file(self.epub_extract_dir, index)
+        uri = Gio.File.new_for_path(str(chapter_file)).get_uri()
+        if fragment:
+            uri = f"{uri}#{fragment}"
+        self._epub_loading_resume = resume
+        self._apply_epub_style()
+        self.webview.load_uri(uri)
+        self._refresh_controls()
+        self._update_epub_outline_active()
+        self._schedule_save_position()
+
+    def _update_epub_outline_active(self):
+        active_id = None
+        for entry in self.outline_entries:
+            if entry.get("page") is not None and entry["page"] <= self.page_index:
+                active_id = entry["id"]
+        self.active_outline_id = active_id
+        for entry_id, row in self.outline_rows.items():
+            if entry_id == active_id:
+                row.add_css_class("rp-outline-active")
+            else:
+                row.remove_css_class("rp-outline-active")
+
+    def _on_epub_load_changed(self, _webview, event):
+        if event != self._webkit.LoadEvent.FINISHED:
+            return
+        self._apply_epub_style()
+        if getattr(self, "_epub_loading_resume", False):
+            self._epub_loading_resume = False
+            fraction = self._epub_resume_fraction
+            if fraction > 0.01:
+                self.webview.evaluate_javascript(
+                    "window.scrollTo(0, document.body.scrollHeight * "
+                    f"{fraction:.4f});",
+                    -1, None, None, None, None, None,
+                )
+        self._refresh_controls()
+
+    def _on_epub_policy(self, _webview, decision, decision_type):
+        if decision_type != self._webkit.PolicyDecisionType.NAVIGATION_ACTION:
+            return False
+        action = decision.get_navigation_action()
+        request = action.get_request()
+        uri = request.get_uri() if request else ""
+        if uri.startswith(("http://", "https://")):
+            decision.ignore()
+            Gio.AppInfo.launch_default_for_uri(uri, None)
+            return True
+        if uri.startswith("file://") and self.epub_book is not None:
+            path = Gio.File.new_for_uri(uri).get_path()
+            if path:
+                try:
+                    relative = Path(path).relative_to(self.epub_extract_dir)
+                except ValueError:
+                    return False
+                # Chapter hrefs are relative to the OPF directory.
+                href = str(relative)
+                opf_dir = self.epub_book._opf_dir
+                if opf_dir and href.startswith(opf_dir + "/"):
+                    href = href[len(opf_dir) + 1:]
+                index = self.epub_book.chapter_index_for_href(href)
+                fragment = urlparse(uri).fragment or None
+                if index is not None and index != self.page_index:
+                    decision.ignore()
+                    self.goto_epub_chapter(index, fragment=fragment)
+                    return True
+                if index is not None:
+                    self.page_index = index
+                    self._refresh_controls()
+                    self._update_epub_outline_active()
+                    self._schedule_save_position()
+        return False
+
+    def _epub_scroll_fraction(self, callback):
+        if self.webview is None:
+            callback(0.0)
+            return
+
+        def done(webview, result, _user_data=None):
+            fraction = 0.0
+            try:
+                value = webview.evaluate_javascript_finish(result)
+                fraction = float(value.to_double())
+            except Exception:
+                fraction = 0.0
+            callback(_clamp(fraction, 0.0, 1.0))
+
+        self.webview.evaluate_javascript(
+            "(function(){var h=document.body.scrollHeight-window.innerHeight;"
+            "return h>0 ? window.scrollY/h : 0;})()",
+            -1, None, None, None, done, None,
+        )
+
+    def _save_epub_position(self):
+        if self.epub_book is None or self.file_path is None:
+            return
+        chapter = self.page_index
+        path = self.file_path
+        title = self.document_title
+        chapters = len(self.epub_book.chapters)
+
+        def save(fraction):
+            self.library.update_position(
+                path,
+                page=chapter,
+                page_count=chapters,
+                zoom_mode="manual",
+                zoom=self.epub_font_scale,
+                scroll_x=0.0,
+                scroll_y=fraction,
+            )
+
+        self._epub_scroll_fraction(save)
 
     # -- highlights -----------------------------------------------------------
 
@@ -2653,6 +2987,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
                 "sidebar": self._sidebar_scroll.get_visible(),
                 "zoom_mode": self.zoom_mode,
                 "zoom": self.zoom,
+                "epub_font_scale": self.epub_font_scale,
             }
         )
         save_state(self._state)

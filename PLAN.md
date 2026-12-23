@@ -43,10 +43,11 @@
 - [x] Send highlighted text / notes into Ryonotes
 - [ ] Bookmarks and reading progress (later)
 
-### Phase 3 — EPUB
+### Phase 3 — EPUB (WebKitGTK)
 
-- EPUB rendering, table of contents, font-size controls
-- Shared recents/resume model with PDFs
+- [x] EPUB parser (spine/TOC/cover), WebKit reader, font-size controls
+- [x] Shared recents/resume model with PDFs
+- [ ] EPUB search and highlights parity (3.2)
 
 ### Later
 
