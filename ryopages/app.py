@@ -10,6 +10,7 @@ highlights with notes and Ryonotes vault export.
 """
 
 import bisect
+import json
 import math
 import sys
 import time
@@ -1954,13 +1955,19 @@ class RyopagesWindow(Adw.ApplicationWindow):
         has_text = bool(self.selected_text)
         self.copy_selection_button.set_sensitive(has_text)
         if hasattr(self, "highlight_button"):
-            self.highlight_button.set_sensitive(has_text)
+            self.highlight_button.set_sensitive(
+                has_text or self.epub_book is not None
+            )
         if has_text:
             self.selection_label.set_label(
                 f"{len(self.selected_text)} characters selected · Ctrl+C copies"
             )
         else:
-            self.selection_label.set_label("Drag on a page to select text")
+            self.selection_label.set_label(
+                "Select text in the book, then Ctrl+H"
+                if self.epub_book is not None
+                else "Drag on a page to select text"
+            )
 
     def clear_selection(self):
         self.selection_start = None
@@ -2046,6 +2053,12 @@ class RyopagesWindow(Adw.ApplicationWindow):
         settings = self.webview.get_settings()
         settings.set_enable_javascript(True)
         settings.set_enable_developer_extras(False)
+        manager = self.webview.get_user_content_manager()
+        manager.register_script_message_handler("ryopages", None)
+        manager.connect(
+            "script-message-received::ryopages",
+            self._on_epub_script_message,
+        )
         self.webview.connect("decide-policy", self._on_epub_policy)
         self.webview.connect("load-changed", self._on_epub_load_changed)
         self.epub_box.remove(self.epub_placeholder)
@@ -2113,9 +2126,6 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self.document_title = book.title
         self.page_sizes = []
         self.page_offsets = []
-        self.highlights = []
-        self.active_highlight_id = None
-        self.doc_key = None
         chapter = 0
         self._epub_resume_fraction = 0.0
         if existing is not None and record is not None:
@@ -2150,7 +2160,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self._refresh_document_labels()
         self._refresh_outline()
         self._refresh_thumbnails()
-        self._refresh_highlights()
+        self._load_highlights()
         self._refresh_library_views()
         self.goto_epub_chapter(chapter, resume=True)
         return True
@@ -2188,6 +2198,11 @@ class RyopagesWindow(Adw.ApplicationWindow):
         if event != self._webkit.LoadEvent.FINISHED:
             return
         self._apply_epub_style()
+        self._apply_epub_highlights()
+        if self.search_query and self.search_matches:
+            chapter, occurrence = self.search_matches[self.search_index]
+            if chapter == self.page_index:
+                self._epub_find(self.search_query, occurrence)
         if getattr(self, "_epub_loading_resume", False):
             self._epub_loading_resume = False
             fraction = self._epub_resume_fraction
@@ -2275,6 +2290,213 @@ class RyopagesWindow(Adw.ApplicationWindow):
 
         self._epub_scroll_fraction(save)
 
+    # -- EPUB search and highlights ------------------------------------------
+
+    def _epub_find(self, query, occurrence=0):
+        if self.webview is None or not query:
+            return
+        controller = self.webview.get_find_controller()
+        options = (
+            self._webkit.FindOptions.CASE_INSENSITIVE
+            | self._webkit.FindOptions.WRAP_AROUND
+        )
+        controller.search(query, options, 1000)
+        for _ in range(occurrence):
+            controller.search_next()
+
+    def _run_epub_search(self, query, jump=True):
+        matches = []
+        truncated = False
+        needle = query.lower()
+        for chapter in range(len(self.epub_book.chapters)):
+            text = self.epub_book.chapter_text(chapter).lower()
+            start = 0
+            occurrence = 0
+            while True:
+                found = text.find(needle, start)
+                if found < 0:
+                    break
+                matches.append((chapter, occurrence))
+                occurrence += 1
+                start = found + max(len(needle), 1)
+                if len(matches) >= MAX_SEARCH_MATCHES:
+                    truncated = True
+                    break
+            if truncated:
+                break
+        self.search_query = query
+        self.search_matches = matches
+        self.search_truncated = truncated
+        if matches:
+            self.search_index = next(
+                (i for i, m in enumerate(matches) if m[0] >= self.page_index),
+                0,
+            )
+            self.status_label.set_label(
+                f"{len(matches)} MATCHES" + ("+" if truncated else "")
+            )
+            if jump:
+                self._go_to_match(self.search_index)
+            else:
+                self._refresh_controls()
+        else:
+            self.search_index = -1
+            self.status_label.set_label("NO MATCHES")
+            self._refresh_controls()
+        return False
+
+    def create_epub_highlight(self):
+        if self.epub_book is None or self.webview is None or not self.doc_key:
+            return None
+        script = """
+        (function() {
+          var sel = window.getSelection();
+          if (!sel || sel.isCollapsed) return '';
+          var text = sel.toString().trim();
+          if (!text) return '';
+          var range = sel.getRangeAt(0);
+          var pre = document.createRange();
+          pre.selectNodeContents(document.body);
+          pre.setEnd(range.startContainer, range.startOffset);
+          var prefix = pre.toString().slice(-60);
+          var post = document.createRange();
+          post.selectNodeContents(document.body);
+          post.setStart(range.endContainer, range.endOffset);
+          var suffix = post.toString().slice(0, 60);
+          return JSON.stringify({text: text, prefix: prefix, suffix: suffix});
+        })()
+        """
+
+        def done(webview, result, _user_data=None):
+            payload = ""
+            try:
+                value = webview.evaluate_javascript_finish(result)
+                payload = value.to_string() or ""
+            except Exception:
+                payload = ""
+            if not payload:
+                self.status_label.set_label("SELECT TEXT IN THE BOOK FIRST")
+                return
+            try:
+                data = json.loads(payload)
+            except Exception:
+                return
+            chapter = self.page_index
+            anchor = {
+                "type": "epub",
+                "chapter": chapter,
+                "href": self.epub_book.chapters[chapter]["href"],
+                "quote": data.get("text", ""),
+                "prefix": data.get("prefix", ""),
+                "suffix": data.get("suffix", ""),
+            }
+            record = self.highlight_store.add(
+                self.doc_key,
+                chapter,
+                [],
+                data.get("text", ""),
+                self.highlight_color,
+                anchor=anchor,
+            )
+            self.highlights = self.highlight_store.for_document(self.doc_key)
+            self.active_highlight_id = record["id"]
+            self._refresh_highlights()
+            self._apply_epub_highlights()
+            self.status_label.set_label(
+                f"HIGHLIGHTED · {len(self.highlights)} IN THIS BOOK"
+            )
+
+        self.webview.evaluate_javascript(
+            script, -1, None, None, None, done, None
+        )
+        return None
+
+    def _apply_epub_highlights(self):
+        if self.epub_book is None or self.webview is None:
+            return
+        chapter_highlights = [
+            {
+                "id": record["id"],
+                "quote": (record.get("anchor") or {}).get(
+                    "quote", record.get("text", "")
+                ),
+                "color": HIGHLIGHT_COLORS.get(
+                    record.get("color", DEFAULT_COLOR),
+                    HIGHLIGHT_COLORS[DEFAULT_COLOR],
+                ),
+                "active": record["id"] == self.active_highlight_id,
+            }
+            for record in self.highlights
+            if int(record.get("page", 0)) == self.page_index
+            and (record.get("anchor") or {}).get("type") == "epub"
+        ]
+        script = """
+        (function(highlights) {
+          document.querySelectorAll('mark.rp-hl').forEach(function(m) {
+            var parent = m.parentNode;
+            while (m.firstChild) parent.insertBefore(m.firstChild, m);
+            parent.removeChild(m);
+            parent.normalize();
+          });
+          function norm(s) { return s.replace(/\\s+/g, ' '); }
+          highlights.forEach(function(hl) {
+            var quote = norm(hl.quote).trim();
+            if (!quote) return;
+            var walker = document.createTreeWalker(
+              document.body, NodeFilter.SHOW_TEXT);
+            var nodes = [], full = '', node;
+            while ((node = walker.nextNode())) {
+              if (node.parentElement &&
+                  ['SCRIPT','STYLE'].includes(node.parentElement.tagName))
+                continue;
+              nodes.push({node: node, start: full.length});
+              full += norm(node.textContent);
+            }
+            var at = full.indexOf(quote);
+            if (at < 0) return;
+            var end = at + quote.length;
+            nodes.slice().reverse().forEach(function(entry) {
+              var text = norm(entry.node.textContent);
+              var nodeStart = entry.start, nodeEnd = entry.start + text.length;
+              if (nodeEnd <= at || nodeStart >= end) return;
+              var from = Math.max(at - nodeStart, 0);
+              var to = Math.min(end - nodeStart, text.length);
+              var range = document.createRange();
+              range.setStart(entry.node, from);
+              range.setEnd(entry.node, to);
+              var mark = document.createElement('mark');
+              mark.className = 'rp-hl';
+              mark.dataset.highlightId = hl.id;
+              mark.style.background = hl.color;
+              mark.style.color = '#1a1a1a';
+              mark.style.borderRadius = '2px';
+              mark.style.cursor = 'pointer';
+              if (hl.active) mark.style.outline = '2px solid ' + hl.color;
+              try { range.surroundContents(mark); } catch (e) {}
+            });
+          });
+          document.querySelectorAll('mark.rp-hl').forEach(function(m) {
+            m.onclick = function() {
+              if (window.webkit && window.webkit.messageHandlers.ryopages)
+                window.webkit.messageHandlers.ryopages.postMessage(
+                  m.dataset.highlightId);
+            };
+          });
+          return document.querySelectorAll('mark.rp-hl').length;
+        })(__HIGHLIGHTS__)
+        """.replace("__HIGHLIGHTS__", json.dumps(chapter_highlights))
+        self.webview.evaluate_javascript(
+            script, -1, None, None, None, None, None
+        )
+
+    def _on_epub_script_message(self, _manager, message):
+        try:
+            highlight_id = message.to_string()
+        except Exception:
+            return
+        if highlight_id:
+            self._select_highlight(highlight_id, jump=False)
+
     # -- highlights -----------------------------------------------------------
 
     def _load_highlights(self):
@@ -2306,9 +2528,13 @@ class RyopagesWindow(Adw.ApplicationWindow):
             )
             self.highlights = self.highlight_store.for_document(self.doc_key)
             self._refresh_highlights()
+            if self.epub_book is not None:
+                self._apply_epub_highlights()
             self.canvas.queue_draw()
 
     def create_highlight(self):
+        if self.epub_book is not None:
+            return self.create_epub_highlight()
         if (
             self.document is None
             or self.doc_key is None
@@ -2388,7 +2614,11 @@ class RyopagesWindow(Adw.ApplicationWindow):
             )
             row.append(label)
             row.append(Gtk.Label(
-                label=f"p. {int(record.get('page', 0)) + 1}",
+                label=(
+                    f"ch. {int(record.get('page', 0)) + 1}"
+                    if (record.get("anchor") or {}).get("type") == "epub"
+                    else f"p. {int(record.get('page', 0)) + 1}"
+                ),
                 css_classes=["rp-recent-page"],
             ))
             button = Gtk.Button(css_classes=["rp-recent-row"])
@@ -2428,6 +2658,8 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self._refresh_highlights()
         if jump:
             self.set_page(int(record.get("page", 0)))
+        if self.epub_book is not None:
+            self._apply_epub_highlights()
         self.canvas.queue_draw()
 
     def save_highlight_note(self):
@@ -2449,6 +2681,8 @@ class RyopagesWindow(Adw.ApplicationWindow):
             self.highlights = self.highlight_store.for_document(self.doc_key)
             self._refresh_highlights()
             self.status_label.set_label("HIGHLIGHT DELETED")
+            if self.epub_book is not None:
+                self._apply_epub_highlights()
             self.canvas.queue_draw()
 
     def export_highlights(self, active_only=False):
@@ -2527,6 +2761,8 @@ class RyopagesWindow(Adw.ApplicationWindow):
             self._sidebar_scroll.set_visible(True)
         if self.document is not None:
             self._stack.set_visible_child_name("viewer")
+        elif self.epub_book is not None:
+            self._stack.set_visible_child_name("epub")
         self.search_entry.grab_focus()
         self.search_entry.select_region(0, -1)
 
@@ -2567,8 +2803,10 @@ class RyopagesWindow(Adw.ApplicationWindow):
             self._clear_search_state(clear_entry=False)
             self._refresh_controls()
             return False
+        if self.epub_book is not None:
+            return self._run_epub_search(query, jump=jump)
         if self.document is None:
-            self.status_label.set_label("OPEN A PDF TO SEARCH")
+            self.status_label.set_label("OPEN A BOOK TO SEARCH")
             self.search_result_label.set_label("No document")
             return False
 
@@ -2637,6 +2875,8 @@ class RyopagesWindow(Adw.ApplicationWindow):
 
     def clear_search(self):
         self._clear_search_state(clear_entry=True)
+        if self.epub_book is not None and self.webview is not None:
+            self.webview.get_find_controller().search_finish()
         self.status_label.set_label("SEARCH CLEARED" if self.document else "LIBRARY")
         self._refresh_controls()
         if hasattr(self, "canvas"):
@@ -2663,6 +2903,14 @@ class RyopagesWindow(Adw.ApplicationWindow):
             return
         self.search_index = index % len(self.search_matches)
         match = self.search_matches[self.search_index]
+        if self.epub_book is not None:
+            chapter, occurrence = match
+            if chapter != self.page_index:
+                self.goto_epub_chapter(chapter)
+            else:
+                self._epub_find(self.search_query, occurrence)
+            self._refresh_controls()
+            return
         self.page_index = match[0]
         GLib.timeout_add(40, lambda: self._scroll_to_match(match))
         self._refresh_controls()
@@ -2914,7 +3162,9 @@ class RyopagesWindow(Adw.ApplicationWindow):
         if control and key == "a" and not editing:
             self.select_current_page_text()
             return True
-        if control and key == "h" and not editing and self.selected_text:
+        if control and key == "h" and not editing and (
+            self.selected_text or self.epub_book is not None
+        ):
             self.create_highlight()
             return True
         if control and key == "q":

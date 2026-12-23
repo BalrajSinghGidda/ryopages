@@ -62,7 +62,7 @@ install -Dm644 data/dev.ryoku.ryopages.svg \
 
 ## Roadmap
 
-- **Next:** EPUB search/highlights parity, then packaging.
+- **Next:** packaging (Ryostore/AUR), bookmarks.
 - **Phase 2:** highlights/annotations and the Ryonotes tie-in.
 - **Phase 3:** EPUB support.
 - **Later:** optional local NPU features such as semantic library search.

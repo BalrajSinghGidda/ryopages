@@ -47,7 +47,7 @@
 
 - [x] EPUB parser (spine/TOC/cover), WebKit reader, font-size controls
 - [x] Shared recents/resume model with PDFs
-- [ ] EPUB search and highlights parity (3.2)
+- [x] EPUB search and highlights parity (3.2)
 
 ### Later
 

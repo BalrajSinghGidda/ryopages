@@ -84,7 +84,7 @@ class HighlightStore:
             key=lambda h: (h.get("page", 0), h.get("created", 0)),
         )
 
-    def add(self, doc_key, page, page_rects, text, color=DEFAULT_COLOR):
+    def add(self, doc_key, page, page_rects, text, color=DEFAULT_COLOR, anchor=None):
         now = time.time()
         record = {
             "id": uuid.uuid4().hex,
@@ -94,6 +94,7 @@ class HighlightStore:
             "text": text,
             "color": color if color in HIGHLIGHT_COLORS else DEFAULT_COLOR,
             "note": "",
+            "anchor": anchor,
             "created": now,
             "modified": now,
         }
@@ -156,7 +157,10 @@ def _highlight_block(record) -> str:
     lines = [f"<!-- ryopages-highlight:{record['id']} -->"]
     for line in (record.get("text") or "").strip().splitlines() or [""]:
         lines.append(f"> {line}" if line else ">")
-    lines.append(f"> — p. {int(record.get('page', 0)) + 1}")
+    if (record.get("anchor") or {}).get("type") == "epub":
+        lines.append(f"> — ch. {int(record.get('page', 0)) + 1}")
+    else:
+        lines.append(f"> — p. {int(record.get('page', 0)) + 1}")
     note = (record.get("note") or "").strip()
     if note:
         lines.append("")
