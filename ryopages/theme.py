@@ -230,6 +230,20 @@ def css_for(p: dict) -> bytes:
         font-size: 8.5pt;
         color: {p['onSurfaceVariant']};
     }}
+    .rp-highlight-chip {{ font-size: 13pt; }}
+    .rp-highlight-important {{ color: #f6c453; }}
+    .rp-highlight-understood {{ color: #7ee2a0; }}
+    .rp-highlight-doubt {{ color: #ff9a9a; }}
+    .rp-highlight-quote {{ font-size: 9pt; color: {p['onSurface']}; }}
+    .rp-highlight-active {{
+        background: {p['primaryContainer']};
+        border: 1px solid {p['primary']};
+    }}
+    .rp-color-button {{ font-size: 8pt; padding: 6px 4px; }}
+    .rp-color-button:checked {{
+        background: {p['primary']};
+        color: {p['onPrimary']};
+    }}
     .rp-search {{
         background: {p['surfaceContainerLow']};
         border: 1px solid {p['outlineVariant']};

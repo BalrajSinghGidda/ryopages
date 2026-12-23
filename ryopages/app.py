@@ -5,7 +5,8 @@ layer: a recents/library shelf for PDFs that live anywhere, per-document
 resume (page, zoom and scroll), and full-text search with highlighted
 matches.  Phase 1.5 adds continuous scroll with virtualized page rendering
 and a PDF outline/bookmarks sidebar.  Phase 1.6 adds sidebar page
-thumbnails and drag text selection with copy.
+thumbnails and drag text selection with copy.  Phase 2 adds sidecar
+highlights with notes and Ryonotes vault export.
 """
 
 import bisect
@@ -25,6 +26,13 @@ gi.require_version("Poppler", "0.18")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango, Poppler
 
+from .highlights import (
+    DEFAULT_COLOR,
+    HIGHLIGHT_COLORS,
+    HighlightStore,
+    document_key,
+    export_to_ryonotes,
+)
 from .library import LibraryStore, ensure_page_thumbnail, ensure_thumbnail
 from .state import load_state, save_state
 from .theme import ThemeWatcher
@@ -143,6 +151,12 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self.selection_style = Poppler.SelectionStyle.GLYPH
         self.selected_text = ""
         self._drag_start_point = None
+        self.highlight_store = HighlightStore()
+        self.doc_key = None
+        self.highlights = []
+        self.active_highlight_id = None
+        self.highlight_color = DEFAULT_COLOR
+        self.highlight_rows = {}
 
         self.search_query = ""
         self.search_matches = []
@@ -447,6 +461,35 @@ class RyopagesWindow(Adw.ApplicationWindow):
             "clicked", lambda *_: self.copy_selected_text()
         )
         box.append(self.copy_selection_button)
+        self.highlight_button = Gtk.Button(
+            label="HIGHLIGHT SELECTION",
+            css_classes=["rp-button"],
+            tooltip_text="Highlight selected text (Ctrl+H)",
+        )
+        self.highlight_button.connect(
+            "clicked", lambda *_: self.create_highlight()
+        )
+        box.append(self.highlight_button)
+        color_row = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
+            css_classes=["rp-control-row"],
+        )
+        self.highlight_color_buttons = {}
+        for color_name in HIGHLIGHT_COLORS:
+            button = Gtk.ToggleButton(
+                label=color_name.upper(),
+                css_classes=["rp-button", "rp-color-button"],
+                tooltip_text=f"Highlight colour: {color_name}",
+            )
+            button.set_active(color_name == DEFAULT_COLOR)
+            button.connect(
+                "toggled",
+                lambda btn, name=color_name: btn.get_active()
+                and self._set_highlight_color(name),
+            )
+            self.highlight_color_buttons[color_name] = button
+            color_row.append(button)
+        box.append(color_row)
         self.selection_label = Gtk.Label(
             label="Drag on a page to select text",
             xalign=0,
@@ -502,7 +545,62 @@ class RyopagesWindow(Adw.ApplicationWindow):
         search_row.append(self.search_clear_button)
         box.append(search_row)
 
-        box.append(self._section("07", "LIBRARY", "棚"))
+        box.append(self._section("07", "HIGHLIGHTS", "印"))
+        self.highlight_list = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL, spacing=4,
+        )
+        box.append(self.highlight_list)
+        self.highlight_empty_label = Gtk.Label(
+            label="No highlights yet — select text, then Ctrl+H",
+            xalign=0, wrap=True, css_classes=["rp-hint"],
+        )
+        box.append(self.highlight_empty_label)
+        self.highlight_note_entry = Gtk.Entry(
+            placeholder_text="Note for selected highlight",
+            css_classes=["rp-search"],
+        )
+        self.highlight_note_entry.connect(
+            "activate", lambda *_: self.save_highlight_note()
+        )
+        box.append(self.highlight_note_entry)
+        note_row = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
+            css_classes=["rp-control-row"],
+        )
+        self.highlight_note_button = Gtk.Button(
+            label="SAVE NOTE", css_classes=["rp-button"],
+        )
+        self.highlight_note_button.connect(
+            "clicked", lambda *_: self.save_highlight_note()
+        )
+        note_row.append(self.highlight_note_button)
+        self.highlight_delete_button = Gtk.Button(
+            label="DELETE", css_classes=["rp-button"],
+            tooltip_text="Delete selected highlight (Delete)",
+        )
+        self.highlight_delete_button.connect(
+            "clicked", lambda *_: self.delete_active_highlight()
+        )
+        note_row.append(self.highlight_delete_button)
+        box.append(note_row)
+        self.highlight_send_button = Gtk.Button(
+            label="SEND TO RYONOTES", css_classes=["rp-button"],
+            tooltip_text="Export selected highlight to the Ryonotes vault",
+        )
+        self.highlight_send_button.connect(
+            "clicked", lambda *_: self.export_highlights(active_only=True)
+        )
+        box.append(self.highlight_send_button)
+        self.highlight_export_button = Gtk.Button(
+            label="EXPORT ALL TO RYONOTES", css_classes=["rp-button"],
+            tooltip_text="Export all highlights for this PDF to the Ryonotes vault",
+        )
+        self.highlight_export_button.connect(
+            "clicked", lambda *_: self.export_highlights()
+        )
+        box.append(self.highlight_export_button)
+
+        box.append(self._section("08", "LIBRARY", "棚"))
         shelf_button = Gtk.Button(label="OPEN SHELF", css_classes=["rp-button"])
         shelf_button.connect("clicked", lambda *_: self.show_shelf())
         box.append(shelf_button)
@@ -521,7 +619,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
         spacer = Gtk.Box(vexpand=True)
         box.append(spacer)
         box.append(Gtk.Label(
-            label="PDF ONLY · PHASE 1.6",
+            label="PDF ONLY · PHASE 2",
             xalign=0,
             css_classes=["rp-hint", "rp-mono"],
         ))
@@ -926,6 +1024,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self._refresh_document_labels()
         self._refresh_outline()
         self._refresh_thumbnails()
+        self._load_highlights()
         self._refresh_library_views()
         self._refresh_controls()
         GLib.idle_add(self._after_open)
@@ -1690,6 +1789,13 @@ class RyopagesWindow(Adw.ApplicationWindow):
         self.canvas.queue_draw()
 
     def _on_canvas_click(self, _gesture, n_press, x, y):
+        if n_press == 1:
+            point = self._canvas_point_to_page(x, y)
+            if point is not None:
+                record = self._highlight_at_point(*point)
+                if record is not None:
+                    self._select_highlight(record["id"], jump=False)
+            return
         if n_press not in (2, 3):
             return
         point = self._canvas_point_to_page(x, y)
@@ -1770,6 +1876,8 @@ class RyopagesWindow(Adw.ApplicationWindow):
             return
         has_text = bool(self.selected_text)
         self.copy_selection_button.set_sensitive(has_text)
+        if hasattr(self, "highlight_button"):
+            self.highlight_button.set_sensitive(has_text)
         if has_text:
             self.selection_label.set_label(
                 f"{len(self.selected_text)} characters selected · Ctrl+C copies"
@@ -1832,6 +1940,251 @@ class RyopagesWindow(Adw.ApplicationWindow):
             height = max(1.0, abs(region.y2 - region.y1) * scale)
             cr.rectangle(x, y, width, height)
             cr.fill()
+
+    # -- highlights -----------------------------------------------------------
+
+    def _load_highlights(self):
+        self.highlights = []
+        self.active_highlight_id = None
+        self.doc_key = None
+        if self.file_path is not None and self.file_path.is_file():
+            try:
+                self.doc_key = document_key(self.file_path)
+                self.highlight_store.register_document(
+                    self.doc_key, self.file_path, self.document_title
+                )
+                self.highlights = self.highlight_store.for_document(self.doc_key)
+            except Exception:
+                self.doc_key = None
+                self.highlights = []
+        self._refresh_highlights()
+
+    def _set_highlight_color(self, color_name):
+        self.highlight_color = color_name
+        for name, button in self.highlight_color_buttons.items():
+            if name != color_name and button.get_active():
+                button.set_active(False)
+        # Recolour the active highlight too, when one is selected and
+        # there is no fresh text selection waiting.
+        if self.active_highlight_id and not self.selected_text:
+            self.highlight_store.update(
+                self.active_highlight_id, color=color_name
+            )
+            self.highlights = self.highlight_store.for_document(self.doc_key)
+            self._refresh_highlights()
+            self.canvas.queue_draw()
+
+    def create_highlight(self):
+        if (
+            self.document is None
+            or self.doc_key is None
+            or not self.selected_text
+            or self.selection_start is None
+        ):
+            return None
+        start_page = min(self.selection_start[0], self.selection_end[0])
+        end_page = max(self.selection_start[0], self.selection_end[0])
+        page_rects = []
+        for page_index in range(start_page, end_page + 1):
+            rect = self._selection_page_rect(page_index)
+            if rect is None:
+                continue
+            try:
+                regions = self.document.get_page(
+                    page_index
+                ).get_selection_region(1.0, self.selection_style, rect)
+            except Exception:
+                regions = []
+            rects = [
+                [
+                    round(min(r.x1, r.x2), 2),
+                    round(min(r.y1, r.y2), 2),
+                    round(max(r.x1, r.x2), 2),
+                    round(max(r.y1, r.y2), 2),
+                ]
+                for r in regions or []
+            ]
+            if rects:
+                page_rects.append({"page": page_index, "rects": rects})
+        if not page_rects:
+            return None
+        record = self.highlight_store.add(
+            self.doc_key,
+            page_rects[0]["page"],
+            page_rects,
+            self.selected_text,
+            self.highlight_color,
+        )
+        self.highlights = self.highlight_store.for_document(self.doc_key)
+        self.active_highlight_id = record["id"]
+        self.clear_selection()
+        self._refresh_highlights()
+        self.status_label.set_label(
+            f"HIGHLIGHTED · {len(self.highlights)} IN THIS PDF"
+        )
+        self.canvas.queue_draw()
+        return record
+
+    def _refresh_highlights(self):
+        if not hasattr(self, "highlight_list"):
+            return
+        self._clear_box(self.highlight_list)
+        self.highlight_rows = {}
+        has_highlights = bool(self.highlights)
+        self.highlight_empty_label.set_visible(not has_highlights)
+        for record in self.highlights:
+            quote = " ".join((record.get("text") or "").split())
+            if len(quote) > 90:
+                quote = quote[:90].rstrip() + "…"
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            chip = Gtk.Label(
+                label="■",
+                css_classes=[
+                    "rp-highlight-chip",
+                    f"rp-highlight-{record.get('color', DEFAULT_COLOR)}",
+                ],
+            )
+            row.append(chip)
+            label = Gtk.Label(
+                label=quote or "(highlight)",
+                xalign=0,
+                wrap=True,
+                hexpand=True,
+                css_classes=["rp-highlight-quote"],
+            )
+            row.append(label)
+            row.append(Gtk.Label(
+                label=f"p. {int(record.get('page', 0)) + 1}",
+                css_classes=["rp-recent-page"],
+            ))
+            button = Gtk.Button(css_classes=["rp-recent-row"])
+            if record["id"] == self.active_highlight_id:
+                button.add_css_class("rp-highlight-active")
+            button.set_child(row)
+            note = (record.get("note") or "").strip()
+            button.set_tooltip_text(note or quote)
+            button.connect(
+                "clicked",
+                lambda *_args, hid=record["id"]: self._select_highlight(
+                    hid, jump=True
+                ),
+            )
+            self.highlight_list.append(button)
+            self.highlight_rows[record["id"]] = button
+
+        active = self.highlight_store.get(self.active_highlight_id) \
+            if self.active_highlight_id else None
+        has_active = active is not None
+        self.highlight_note_entry.set_sensitive(has_active)
+        self.highlight_note_button.set_sensitive(has_active)
+        self.highlight_delete_button.set_sensitive(has_active)
+        self.highlight_send_button.set_sensitive(has_active)
+        self.highlight_export_button.set_sensitive(has_highlights)
+        if has_active:
+            if self.highlight_note_entry.get_text() != (active.get("note") or ""):
+                self.highlight_note_entry.set_text(active.get("note") or "")
+        else:
+            self.highlight_note_entry.set_text("")
+
+    def _select_highlight(self, highlight_id, jump=False):
+        record = self.highlight_store.get(highlight_id)
+        if record is None:
+            return
+        self.active_highlight_id = highlight_id
+        self._refresh_highlights()
+        if jump:
+            self.set_page(int(record.get("page", 0)))
+        self.canvas.queue_draw()
+
+    def save_highlight_note(self):
+        if not self.active_highlight_id:
+            return
+        self.highlight_store.update(
+            self.active_highlight_id,
+            note=self.highlight_note_entry.get_text().strip(),
+        )
+        self.highlights = self.highlight_store.for_document(self.doc_key)
+        self._refresh_highlights()
+        self.status_label.set_label("HIGHLIGHT NOTE SAVED")
+
+    def delete_active_highlight(self):
+        if not self.active_highlight_id:
+            return
+        if self.highlight_store.delete(self.active_highlight_id):
+            self.active_highlight_id = None
+            self.highlights = self.highlight_store.for_document(self.doc_key)
+            self._refresh_highlights()
+            self.status_label.set_label("HIGHLIGHT DELETED")
+            self.canvas.queue_draw()
+
+    def export_highlights(self, active_only=False):
+        if self.doc_key is None or not self.highlights:
+            return None
+        include_ids = None
+        if active_only:
+            if not self.active_highlight_id:
+                return None
+            include_ids = {self.active_highlight_id}
+        try:
+            note_path = export_to_ryonotes(
+                self.highlight_store,
+                self.doc_key,
+                self.document_title,
+                self.file_path,
+                include_ids=include_ids,
+            )
+        except Exception as error:
+            self._show_error("Could not export to Ryonotes", str(error))
+            return None
+        self.status_label.set_label("EXPORTED TO RYONOTES")
+        return note_path
+
+    def _highlight_at_point(self, page_index, pdf_x, pdf_y):
+        for record in reversed(self.highlights):
+            for entry in record.get("page_rects", []):
+                if entry.get("page") != page_index:
+                    continue
+                for x1, y1, x2, y2 in entry.get("rects", []):
+                    if x1 <= pdf_x <= x2 and y1 <= pdf_y <= y2:
+                        return record
+        return None
+
+    def _draw_saved_highlights(self, context, page_index):
+        for record in self.highlights:
+            colour = _hex_rgba(
+                HIGHLIGHT_COLORS.get(
+                    record.get("color", DEFAULT_COLOR),
+                    HIGHLIGHT_COLORS[DEFAULT_COLOR],
+                ),
+                0.42,
+            )
+            context.set_source_rgba(
+                colour.red, colour.green, colour.blue, colour.alpha
+            )
+            for entry in record.get("page_rects", []):
+                if entry.get("page") != page_index:
+                    continue
+                for x1, y1, x2, y2 in entry.get("rects", []):
+                    context.rectangle(x1, y1, max(1.0, x2 - x1), max(1.0, y2 - y1))
+                    context.fill()
+            if record["id"] == self.active_highlight_id:
+                outline = _hex_rgba(
+                    HIGHLIGHT_COLORS.get(
+                        record.get("color", DEFAULT_COLOR),
+                        HIGHLIGHT_COLORS[DEFAULT_COLOR],
+                    ),
+                    0.95,
+                )
+                context.set_source_rgba(
+                    outline.red, outline.green, outline.blue, outline.alpha
+                )
+                context.set_line_width(1.4)
+                for entry in record.get("page_rects", []):
+                    if entry.get("page") != page_index:
+                        continue
+                    for x1, y1, x2, y2 in entry.get("rects", []):
+                        context.rectangle(x1, y1, x2 - x1, y2 - y1)
+                        context.stroke()
 
     # -- search -------------------------------------------------------------
 
@@ -2039,6 +2392,18 @@ class RyopagesWindow(Adw.ApplicationWindow):
                 int(self.selection_style),
             ),
             self.theme.palette.get("primary"),
+            tuple(
+                (
+                    record["id"],
+                    record.get("color"),
+                    record["id"] == self.active_highlight_id,
+                )
+                for record in self.highlights
+                if any(
+                    entry.get("page") == page_index
+                    for entry in record.get("page_rects", [])
+                )
+            ),
         )
         key = (page_index, round(scale, 4), device_scale, overlay_key)
         cached = self._page_surface_cache.get(key)
@@ -2064,6 +2429,7 @@ class RyopagesWindow(Adw.ApplicationWindow):
         # Bake search/selection highlights into the page surface at the
         # origin; drawing them later at large document y-offsets can be
         # clipped by the GTK/Cairo pipeline, like the glyph garbling was.
+        self._draw_saved_highlights(context, page_index)
         self._draw_search_highlights(
             context, page_index, 0, 0, 1.0, page_height, self.theme.palette
         )
@@ -2214,6 +2580,9 @@ class RyopagesWindow(Adw.ApplicationWindow):
         if control and key == "a" and not editing:
             self.select_current_page_text()
             return True
+        if control and key == "h" and not editing and self.selected_text:
+            self.create_highlight()
+            return True
         if control and key == "q":
             self.close()
             return True
@@ -2225,6 +2594,9 @@ class RyopagesWindow(Adw.ApplicationWindow):
             return True
         if editing:
             return False
+        if key == "delete" and self.active_highlight_id:
+            self.delete_active_highlight()
+            return True
         if key == "escape":
             if self.selected_text or self.selection_start is not None:
                 self.clear_selection()

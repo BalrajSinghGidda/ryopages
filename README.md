@@ -27,6 +27,9 @@ anywhere on disk. There is no forced library folder.
   and active-page highlighting that follows scrolling.
 - Text selection: drag across pages to select, double-click a word,
   triple-click a line, `Ctrl+A` selects the current page, `Ctrl+C` copies.
+- Highlights with notes (`Ctrl+H`), stored in a sidecar file keyed by
+  content hash so PDFs stay pristine and moved files keep their
+  highlights. Export highlights to the Ryonotes vault as markdown.
 - Page navigation: sidebar controls, page-number entry, arrow keys,
   Page Up/Down, Space, Home/End.
 - Zoom: fit width, fit page, actual size, `Ctrl++` / `Ctrl+-` / `Ctrl+0`,
@@ -57,7 +60,7 @@ install -Dm644 data/dev.ryoku.ryopages.svg \
 
 ## Roadmap
 
-- **Next:** highlights/annotations and the Ryonotes tie-in.
+- **Next:** EPUB support, then packaging.
 - **Phase 2:** highlights/annotations and the Ryonotes tie-in.
 - **Phase 3:** EPUB support.
 - **Later:** optional local NPU features such as semantic library search.

@@ -37,11 +37,11 @@
 - [x] Page thumbnails
 - [x] Text selection and copy
 
-### Phase 2 — study layer
+### Phase 2 — highlights and Ryonotes tie-in
 
-- Highlights and annotations with durable persistence
-- Send highlighted text / notes into Ryonotes
-- Bookmarks and reading progress
+- [x] Sidecar highlights with notes, keyed by content hash
+- [x] Send highlighted text / notes into Ryonotes
+- [ ] Bookmarks and reading progress (later)
 
 ### Phase 3 — EPUB
 
