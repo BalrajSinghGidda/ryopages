@@ -3133,9 +3133,9 @@ class RyopagesWindow(Adw.ApplicationWindow):
             return False
         for gfile in files:
             path = gfile.get_path()
-            if path and path.lower().endswith(".pdf"):
+            if path and path.lower().endswith((".pdf", ".epub")):
                 return self.open_gfile(gfile)
-        self.status_label.set_label("DROP A PDF")
+        self.status_label.set_label("DROP A PDF OR EPUB")
         return False
 
     def _install_keyboard(self):
