@@ -45,7 +45,7 @@ PDF-only for v1. EPUB is a later phase, not a v1 promise.
 ## Run
 
 ```sh
-cd ~/Projects/ryopages
+cd ~/hermoine-space/projects/ryopages
 python3 -m ryopages
 python3 -m ryopages ~/Downloads/report.pdf
 ```

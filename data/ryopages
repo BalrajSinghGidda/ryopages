@@ -1,2 +1,2 @@
 #!/bin/sh
-cd "$HOME/Projects/ryopages" && exec python3 -m ryopages "$@"
+cd "$HOME/hermoine-space/projects/ryopages" && exec python3 -m ryopages "$@"
